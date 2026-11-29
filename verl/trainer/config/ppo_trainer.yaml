@@ -57,6 +57,8 @@ actor_rollout_ref:
     clip_ratio_c: 3.0 # lower bound of the value for Dual-clip PPO from https://arxiv.org/pdf/1912.09729
     loss_agg_mode: "token-mean" # / "seq-mean-token-sum" / "seq-mean-token-mean"
     entropy_coeff: 0.001
+    router_entropy_tau: null    # τ：题目平均动作熵下限（null 关闭 router 动作级熵正则）
+    router_entropy_beta: 1.0    # β：熵正则强度
     use_invalid_action_penalty: True
     invalid_action_penalty_coef: 0.1
     use_kl_loss: False # True for GRPO

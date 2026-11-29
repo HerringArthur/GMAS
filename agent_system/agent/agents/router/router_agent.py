@@ -22,7 +22,7 @@ from verl import DataProto
 
 from agent_system.agent.agents.base import BaseAgent
 from agent_system.agent.registry import AgentRegistry
-from agent_system.multi_turn_rollout.utils import preprocess_batch
+from agent_system.multi_turn_rollout.utils import available_roles_for, preprocess_batch
 
 
 ROLE_DESCRIPTIONS = {
@@ -82,7 +82,7 @@ class RouterAgent(BaseAgent):
         round_index: int = 1,
     ) -> Tuple[DataProto, List[str]]:
         last_search_step = self.config.env.env_name == "search" and step == self.config.env.max_steps
-        available_roles = [role for role in self.role_ids if not (last_search_step and role == "SEARCH")]
+        available_roles = available_roles_for(self.role_ids, self.config.env.env_name, step, self.config.env.max_steps)
         role_descriptions = ROLE_DESCRIPTIONS[self.config.env.env_name]
         budget_line = (
             f"\n# Budget\n"

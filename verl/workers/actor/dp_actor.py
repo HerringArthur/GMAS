@@ -33,6 +33,7 @@ from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss, kl_penalt
 from verl.utils.debug import GPUMemoryLogger
 from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
+from verl.utils.model import compute_position_id_with_mask
 from verl.utils.py_functional import append_to_dict
 from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
 from verl.utils.torch_functional import logprobs_from_logits
@@ -79,6 +80,26 @@ def _micro_batch_loss_scale(response_mask, loss_agg_mode, normalizer):
         return 1.0
     count = response_mask.sum() if loss_agg_mode == "token-mean" else response_mask.shape[0]
     return count / normalizer
+
+
+def _normalized_action_entropy(z, cand_valid):
+    """z (n, K) float，cand_valid (n, K) bool → 按可用动作数归一化的熵 h (n,) fp32。
+
+    全空候选行（num_actions=0）在 softmax 之前处理：log_softmax(全 -inf) 会得到 NaN（0*NaN
+    仍是 NaN），随后 scatter_add_ 会污染该行 qid 对应的题目熵、使 sum_u_h<tau 误判为 False。
+    这里把空行的 -inf 换成有限值，softmax 后熵归零；再乘 (num_actions>0) 的浮点掩码（0*h
+    仍是 MulBackward）既保证有限零值、又保留计算图，避免其 backward 退化为 no-op 破坏归约。
+    """
+    z32 = z.float().masked_fill(~cand_valid, float("-inf"))
+    num_actions = cand_valid.sum(-1)
+    empty = num_actions == 0
+    z32 = z32.masked_fill(empty.unsqueeze(-1), 0.0)
+    log_p = torch.log_softmax(z32, dim=-1)
+    p = log_p.exp()
+    h_unnorm = -(p * log_p.masked_fill(~cand_valid, 0.0)).sum(-1)
+    denom = num_actions.float().log().clamp_min(1e-12)
+    h = h_unnorm / denom
+    return h * (num_actions > 0).float()
 
 
 class DataParallelPPOActor(BasePPOActor):
@@ -399,6 +420,137 @@ class DataParallelPPOActor(BasePPOActor):
 
         return log_probs, entropys
 
+    def _iter_router_candidate_chunks(self, sub_batch, route_ids):
+        """按候选行 (n*K) 分块，逐块 yield (候选 micro_batch, 候选 mask, 起止)。
+
+        每行展开成 K 条完整 prompt，长 prompt 下 K 条一次前向会超过 micro_batch token 预算
+        （`max(1,…)` 至少一行、但一行×K 仍超限），故直接按候选行分块：单块候选 token 量 ≤ 预算，
+        固定 microbatch 模式再遵守 ppo_micro_batch_size_per_gpu。分块数只依赖 n（本地行数）与
+        配置，跨卡一致，不破坏 FSDP/Ulysses 归约同步。
+        """
+        input_ids = sub_batch["input_ids"]
+        attention_mask = sub_batch["attention_mask"]
+        cand_ids = sub_batch["entropy_cand_ids"]            # (n, K, M)
+        cand_mask = sub_batch["entropy_cand_mask"].to(torch.bool)
+        n, K, M = cand_ids.shape
+        resp_len = sub_batch["responses"].size(1)
+        prompt_len = input_ids.size(1) - resp_len           # 固定 prompt 区长度 Pmax（已左填充）
+        route = torch.tensor(route_ids, device=input_ids.device, dtype=torch.long)  # (R,)
+        R = route.size(0)
+        seq_len = prompt_len + R + M
+
+        sp = self.ulysses_sequence_parallel_size
+        max_tokens = self.config.get("ppo_max_token_len_per_gpu", 16384) * sp
+        chunk_cand = max(1, max_tokens // seq_len)          # 单块候选行数（token 预算下限）
+        if not self.config.get("use_dynamic_bsz", False):
+            fixed = self.config.get("ppo_micro_batch_size_per_gpu", None)
+            if fixed:
+                chunk_cand = min(chunk_cand, max(1, int(fixed)))
+
+        for start in range(0, n * K, chunk_cand):
+            end = min(start + chunk_cand, n * K)
+            idx = torch.arange(start, end, device=input_ids.device)
+            i = idx // K
+            c = idx % K
+
+            prompt = input_ids[i, :prompt_len]              # (chunk, P)
+            p_mask = attention_mask[i, :prompt_len]
+            cid = cand_ids[i, c]                            # (chunk, M)
+            cmask = cand_mask[i, c]
+            cand_input = torch.cat([prompt, route.expand(end - start, R), cid], dim=-1)
+            cand_attn = torch.cat([
+                p_mask,
+                torch.ones(end - start, R, dtype=p_mask.dtype, device=input_ids.device),
+                cmask.to(p_mask.dtype),
+            ], dim=-1)
+            cand_pos = compute_position_id_with_mask(cand_attn)  # cumsum(mask)-1，兼容左填充
+            yield ({"input_ids": cand_input, "attention_mask": cand_attn,
+                    "position_ids": cand_pos, "responses": cid},
+                   cmask, start, end)
+
+    def _forward_router_candidate_z(self, sub_batch, route_ids, temperature):
+        """逐候选块前向，返回动作分数 z (n, K)。caller 在 no_grad 下调用时 z 即 detach。"""
+        z_parts = []
+        for cand_batch, cmask, _start, _end in self._iter_router_candidate_chunks(sub_batch, route_ids):
+            _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
+                                                     calculate_entropy=False)   # (chunk, M)
+            z_parts.append((log_probs.float() * cmask).sum(dim=-1))
+        n, K, _ = sub_batch["entropy_cand_ids"].shape
+        return torch.cat(z_parts).view(n, K)
+
+    def _backward_router_candidate_grad(self, sub_batch, route_ids, temperature, grad_z):
+        """逐候选块重算前向，用 ∂L/∂z 做种子反传并立即释放该块计算图。
+
+        grad_z (n, K) 是熵损失对 z 的梯度（已在 detach 的 z 上求得）。每块只保留 chunk_cand 条
+        候选的图，反传后即释放，避免把全部 n*K 条候选图留到统一 backward（否则反传显存不受
+        microbatch 限制）。
+        """
+        grad_z_flat = grad_z.reshape(-1)                    # (n*K,)
+        for cand_batch, cmask, start, end in self._iter_router_candidate_chunks(sub_batch, route_ids):
+            _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
+                                                     calculate_entropy=False)   # (chunk, M)
+            z_chunk = (log_probs.float() * cmask).sum(dim=-1)                    # (chunk,)
+            (z_chunk * grad_z_flat[start:end]).sum().backward()
+
+    def _router_entropy_step(self, data, temperature):
+        b = data.batch
+        route_ids = data.meta_info["router_entropy_route_ids"]
+        Q = int(data.meta_info["router_entropy_Q"])            # bug #1：Q 由 driver 下发，不再本地 max
+        tau = float(data.meta_info["router_entropy_tau"])      # bug #5：tau/beta 与 driver 同一来源
+        beta = float(data.meta_info["router_entropy_beta"])
+        wg_id = data.non_tensor_batch["wg_id"][0]
+        sp = self.ulysses_sequence_parallel_size
+        # bug #4：preprocess_data 已在 SP 组内复制数据；D 取 DP 世界大小，聚合后再除 sp 抵消重复
+        world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        D = world // sp
+
+        weight = b["entropy_weight"].to(torch.float32)          # 非 decision 行 = 0（零梯度）
+        qid = b["entropy_qid"].to(torch.long)
+        keys = ("input_ids", "attention_mask", "responses", "entropy_cand_ids", "entropy_cand_mask")
+        sub_batch = {k: b[k] for k in keys}
+        cand_valid = b["entropy_cand_mask"].to(torch.bool).any(dim=-1)   # (n_local, K)
+
+        # bug #3(补丁)：两遍前向须对应同一熵目标。train() 下 dropout 会抽样不同掩码，故记录 RNG 状态、
+        # 反传前恢复，让阈值判断与梯度反传使用同一批 dropout 掩码。不能用 eval()——那会连带关掉 Qwen3
+        # 的梯度检查点（检查点仅在 gradient_checkpointing and self.training 时启用），反传退化为保留
+        # 完整激活，可能 OOM。
+        cpu_rng = torch.random.get_rng_state()
+        rng_device = get_torch_device() if is_cuda_available or is_npu_available else None
+        device_rng = rng_device.get_rng_state() if rng_device is not None else None
+
+        # (1) no_grad 逐候选块前向得 detach 的 z，聚合题目级平均熵 h̄_q → 阈值开关 m_q
+        with torch.no_grad():
+            z_all = self._forward_router_candidate_z(sub_batch, route_ids, temperature)
+            h_all = _normalized_action_entropy(z_all, cand_valid)
+            sum_u_h = torch.zeros(Q, device=weight.device, dtype=torch.float32)
+            sum_u_h.scatter_add_(0, qid, weight * h_all)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(sum_u_h, op=torch.distributed.ReduceOp.SUM)
+            sum_u_h = sum_u_h / sp
+        m = (sum_u_h < tau)                                     # (Q,)
+
+        # ∂L/∂z：在 detach 的 z 上做轻量 autograd（softmax/熵只涉及 n_local×K 个浮点），
+        # 得到逐候选的梯度种子，供下面分块重算反传。
+        z_node = z_all.clone().requires_grad_(True)
+        h_node = _normalized_action_entropy(z_node, cand_valid)
+        loss_node = -(beta * D / Q) * (m[qid].float() * weight * h_node).sum()
+        loss_node.backward()
+        grad_z = z_node.grad                                   # (n_local, K)
+
+        # (2) 恢复 RNG，逐候选块重算前向 + 种子反传；每块反传后即释放图，反传显存压到 microbatch
+        torch.random.set_rng_state(cpu_rng)
+        if device_rng is not None:
+            rng_device.set_rng_state(device_rng)
+        self._backward_router_candidate_grad(sub_batch, route_ids, temperature, grad_z)
+
+        # (3) 日志：真实损失 β/Q Σ max(0, τ − h̄_q)
+        with torch.no_grad():
+            real_loss = (beta / Q) * torch.clamp(tau - sum_u_h, min=0.0).sum()
+        return {
+            f"actor/{wg_id}/router_entropy_loss": real_loss.item(),
+            f"actor/{wg_id}/router_entropy_below_tau": int(m.sum().item()),
+        }
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
         # make sure we are in training mode
@@ -422,6 +574,9 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("loss_mask")
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
+        # entropy_* 不加进 select_keys：它们只需待在 full_data.batch，由 _router_entropy_step(full_data) 直接读；
+        # 加进去只会让 dataloader 把 (n,K,M) 的 entropy_cand_ids 也切进每个 minibatch，白耗拷贝。
+        full_data = data
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -470,6 +625,11 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
 
                 self.actor_optimizer.zero_grad()
+
+                if (batch_idx == 0
+                        and full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False)):
+                    entropy_metrics = self._router_entropy_step(full_data, temperature)
+                    append_to_dict(metrics, entropy_metrics)
 
                 for data in micro_batches:
                     # Support all hardwares

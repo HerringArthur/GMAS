@@ -73,8 +73,101 @@ from agent_system.multi_turn_rollout import (
     get_valid_action_mask,
 )
 from agent_system.agent.utils import build_wg_ids, normalize_agent_id, normalize_model_id
+from agent_system.multi_turn_rollout.utils import available_roles_for
 
 WorkerType = Type[Worker]
+
+
+def _longest_common_prefix(seqs):
+    if not seqs:
+        return []
+    pre = list(seqs[0])
+    for s in seqs[1:]:
+        i = 0
+        while i < min(len(pre), len(s)) and pre[i] == s[i]:
+            i += 1
+        pre = pre[:i]
+    return pre
+
+
+def attach_router_entropy_index(sub_batch, tokenizer, config):
+    """给含 Router 行的 batch 挂上 4 个 per-row 张量，返回 (batch, route_ids, Q)。
+
+    非 Router/无效行的 weight=0、cand_mask=0、qid=0，键在整批统一存在，
+    便于 DataProto.concat 跨 wg 合并（否则键不一致会失败）。
+    Q 是全局题目数，由 driver 统一算出并随 meta_info 下发，worker 不再用本地 max 推 Q。
+    """
+    nt = sub_batch.non_tensor_batch
+    agent_ids = nt["agent_id"]
+    uids = nt["uid"]
+    traj_uids = nt["traj_uid"]
+    env_steps = nt["env_step"]
+    row_ids = nt["rollout_row_id"]
+    n = len(sub_batch)
+
+    is_router = np.asarray(agent_ids) == "Router Agent"
+    # 无效行（selected_role==""，含 inactive 与 active-非法）不参与熵：只统计"真正决策且输出合法"的行
+    is_valid = np.asarray(nt["is_action_valid"]).astype(bool)
+    decision = is_router & is_valid
+    # 副本与源共享 (traj_uid, env_step, rollout_row_id)；真实重试有不同 rollout_row_id
+    decision_keys = list(zip(traj_uids, env_steps, row_ids))
+
+    # G_q：每个 uid 的不同 traj_uid 数（只统计有效决策行）
+    traj_per_uid = {}
+    for uid, traj, r in zip(uids, traj_uids, decision):
+        if r:
+            traj_per_uid.setdefault(uid, set()).add(traj)
+    G_q = {uid: len(s) for uid, s in traj_per_uid.items()}
+
+    # T_qi：每个 (uid, traj_uid) 的不同 decision_key 数（重试算不同决策）
+    traj_dec = {}
+    for uid, traj, key, r in zip(uids, traj_uids, decision_keys, decision):
+        if r:
+            traj_dec.setdefault((uid, traj), set()).add(key)
+
+    # u_{qit} = 1/(G_q T_qi)；同一 decision_key 的副本行 weight=0（去重）
+    seen = {}
+    weight = np.zeros(n, dtype=np.float32)
+    for i, (uid, traj, key, r) in enumerate(zip(uids, traj_uids, decision_keys, decision)):
+        if not r:
+            continue
+        if key not in seen:                       # 该真实决策的"代表行"
+            seen[key] = i
+            weight[i] = 1.0 / (G_q[uid] * len(traj_dec[(uid, traj)]))
+
+    qid_map = {uid: k for k, uid in enumerate(sorted({u for u, r in zip(uids, decision) if r}))}
+    qid = np.array([qid_map.get(u, 0) for u in uids], dtype=np.int64)
+
+    # 候选动作 token：开标签取「<route>+role」最长公共前缀，动作名取剩余后缀
+    role_ids = list(config.agent.role_ids)                 # 全量职责集，例如 ["SEARCH","VERIFY","ANSWER"]
+    enc = lambda s: tokenizer.encode(s, add_special_tokens=False)
+    full = {role: enc("<route>" + role) for role in role_ids}
+    full["FINISH"] = enc("<route>FINISH")
+    route_ids = _longest_common_prefix(list(full.values()))
+    cand_toks = {role: full[role][len(route_ids):] for role in full}
+
+    # 每行可用动作由单一 helper 决定（与 router 同一逻辑），再补 FINISH
+    env_name = config.env.env_name
+    max_steps = config.env.max_steps
+    role_order = role_ids + ["FINISH"]
+    K = len(role_order)
+    M = max(len(t) for t in cand_toks.values())
+    cand_ids = np.zeros((n, K, M), dtype=np.int64)
+    cand_mask = np.zeros((n, K, M), dtype=bool)
+    for i in range(n):
+        if not decision[i]:
+            continue
+        cols = available_roles_for(role_ids, env_name, env_steps[i], max_steps) + ["FINISH"]
+        for c, role in enumerate(cols):
+            t = cand_toks[role]
+            cand_ids[i, c, :len(t)] = t
+            cand_mask[i, c, :len(t)] = True
+
+    sub_batch.batch["entropy_weight"] = torch.from_numpy(weight)
+    sub_batch.batch["entropy_qid"] = torch.from_numpy(qid)
+    sub_batch.batch["entropy_cand_ids"] = torch.from_numpy(cand_ids)
+    sub_batch.batch["entropy_cand_mask"] = torch.from_numpy(cand_mask)
+    return sub_batch, route_ids, len(qid_map)
 
 
 class Role(Enum):
@@ -1301,6 +1394,8 @@ class RayPPOTrainer:
                     if has_training_rows:
                         multiagent_batch: Dict[str, DataProto] = split_batch_by_wg_ids(batch, unique_wg_ids)
 
+                        router_wg_id = None
+                        router_entropy_enabled = False
                         for wg_id in multiagent_batch.keys():
                             sub_batch = multiagent_batch[wg_id]
 
@@ -1319,12 +1414,33 @@ class RayPPOTrainer:
                             if self.config.trainer.balance_batch:
                                 self._balance_batch(sub_batch, wg_id, metrics=metrics, logging_prefix= f"global_seqlen/{wg_id}")
 
+                            if (sub_batch.non_tensor_batch["agent_id"] == "Router Agent").any():
+                                router_wg_id = wg_id
+
                             # compute global_valid tokens
                             sub_batch.meta_info[f"{wg_id}/global_token_num"] = torch.sum(sub_batch.batch["attention_mask"], dim=-1).tolist()
 
                             multiagent_batch[wg_id] = sub_batch
 
                         batch: DataProto = combine_batches(multiagent_batch)
+                        if router_wg_id is not None:
+                            # 用 Router 自己的 agent-specific 配置判断是否启用熵正则（bug #5：
+                            # 全局 tau 为 null 但 Router 通过 agent_specific_parameters 开启时，两端应同一来源）。
+                            router_actor_cfg = self.wg_to_agents_mapping[router_wg_id][0]["config_actor_rollout_ref"].actor
+                            tau = router_actor_cfg.get("router_entropy_tau", None)
+                            if tau is not None:
+                                # 统一挂到合并批（全行可见、非 Router 行为 0），避免 DataProto.concat
+                                # 因各 wg 子批键不一致（只有 Router 子批带 entropy_*）而失败。
+                                batch, route_ids, Q = attach_router_entropy_index(
+                                    batch, self.tokenizers[router_wg_id], self.config)
+                                # Q==0（本批无有效 Router 决策）时跳过熵阶段，避免空 tensor 归约与除零
+                                if Q > 0:
+                                    # tau/beta/Q/route_ids 全由 driver 下发给 worker，作为唯一事实来源（bug #1/#5）
+                                    batch.meta_info["router_entropy_route_ids"] = route_ids
+                                    batch.meta_info["router_entropy_Q"] = Q
+                                    batch.meta_info["router_entropy_tau"] = float(tau)
+                                    batch.meta_info["router_entropy_beta"] = float(router_actor_cfg.get("router_entropy_beta", 1.0))
+                                    router_entropy_enabled = True
 
                         batch.meta_info[f"global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
@@ -1497,6 +1613,9 @@ class RayPPOTrainer:
                                             [role_indices[name] for name in sub_batch.non_tensor_batch["agent_id"]],
                                             dtype=torch.long, device=sub_batch.batch["responses"].device,
                                         )
+                                    sub_batch.meta_info[f"{wg_id}/router_entropy_enabled"] = (
+                                        router_entropy_enabled and wg_id == router_wg_id
+                                    )
                                     actor_output = self.actor_rollout_wg[wg_id].update_actor(sub_batch)
                                     actor_output_metrics = reduce_metrics(actor_output.meta_info[f"{wg_id}/metrics"])
                                     metrics.update(actor_output_metrics)

@@ -28,6 +28,12 @@ import verl.utils.torch_functional as verl_F
 from verl.utils.dataset.rl_dataset import collate_fn
 
 
+def available_roles_for(role_ids, env_name, step, max_steps):
+    """Router 在给定 env step 下可选的职责集（search 末步去掉 SEARCH）。"""
+    last_search_step = env_name == "search" and step == max_steps
+    return [role for role in role_ids if not (last_search_step and role == "SEARCH")]
+
+
 def get_valid_action_mask(data: DataProto) -> np.ndarray:
     """Return protocol-validity flags for rollout diagnostics.
 
