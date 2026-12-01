@@ -603,7 +603,7 @@ class DataParallelPPOActor(BasePPOActor):
 
         metrics = {}
         for epoch in range(self.config.ppo_epochs):
-            for batch_idx, data in enumerate(dataloader):
+            for data in dataloader:
                 # split batch into micro_batches
                 mini_batch = data
                 mini_tensors = mini_batch.batch if isinstance(mini_batch, DataProto) else mini_batch
@@ -626,8 +626,12 @@ class DataParallelPPOActor(BasePPOActor):
 
                 self.actor_optimizer.zero_grad()
 
-                if (batch_idx == 0
-                        and full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False)):
+                # Apply the question-level regularizer at every optimizer step,
+                # using current parameters and the full batch's question weights.
+                # Restricting it to the first minibatch leaves later PPO updates
+                # unconstrained. beta is the coefficient per optimizer step;
+                # dividing by the minibatch count would weaken that objective.
+                if full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False):
                     entropy_metrics = self._router_entropy_step(full_data, temperature)
                     append_to_dict(metrics, entropy_metrics)
 
