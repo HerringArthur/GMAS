@@ -551,6 +551,28 @@ class DataParallelPPOActor(BasePPOActor):
             f"actor/{wg_id}/router_entropy_below_tau": int(m.sum().item()),
         }
 
+    def _snapshot_param_grads(self):
+        """Copy the gradient currently accumulated on the actor parameters.
+
+        The router-entropy term re-forwards every router row x K candidates
+        twice (probe pass + seeded backward). Differentiating it once and
+        replaying the result on each optimizer step keeps the per-step
+        coefficient intact without paying that cost again.
+        """
+        return [
+            (param, param.grad.detach().clone())
+            for param in self.actor_module.parameters()
+            if param.requires_grad and param.grad is not None
+        ]
+
+    def _accumulate_param_grads(self, snapshot):
+        """Add a snapshot produced by ``_snapshot_param_grads`` to live grads."""
+        for param, grad in snapshot:
+            if param.grad is None:
+                param.grad = grad.clone()
+            else:
+                param.grad.add_(grad)
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
         # make sure we are in training mode
@@ -602,7 +624,21 @@ class DataParallelPPOActor(BasePPOActor):
             dataloader = batch.split(self.config.ppo_mini_batch_size)
 
         metrics = {}
+        router_entropy_enabled = full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False)
+        # Re-running the router-entropy term per inner minibatch costs ~10 full
+        # sweeps over the router rows (probe + seeded backward) per
+        # update_actor, which dominated training time. Compute it once per
+        # epoch instead and replay the resulting gradient at every optimizer
+        # step, so beta keeps its per-step meaning.
+        router_entropy_once = self.config.get("router_entropy_once_per_update", True)
         for epoch in range(self.config.ppo_epochs):
+            entropy_grads = None
+            if router_entropy_enabled and router_entropy_once:
+                self.actor_optimizer.zero_grad()
+                append_to_dict(metrics, self._router_entropy_step(full_data, temperature))
+                entropy_grads = self._snapshot_param_grads()
+                self.actor_optimizer.zero_grad()
+
             for data in dataloader:
                 # split batch into micro_batches
                 mini_batch = data
@@ -626,12 +662,10 @@ class DataParallelPPOActor(BasePPOActor):
 
                 self.actor_optimizer.zero_grad()
 
-                # Apply the question-level regularizer at every optimizer step,
-                # using current parameters and the full batch's question weights.
-                # Restricting it to the first minibatch leaves later PPO updates
-                # unconstrained. beta is the coefficient per optimizer step;
-                # dividing by the minibatch count would weaken that objective.
-                if full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False):
+                # The regularizer normally runs once per epoch and its gradient
+                # is replayed below. This branch only fires when
+                # router_entropy_once_per_update is disabled.
+                if router_entropy_enabled and not router_entropy_once:
                     entropy_metrics = self._router_entropy_step(full_data, temperature)
                     append_to_dict(metrics, entropy_metrics)
 
@@ -731,6 +765,8 @@ class DataParallelPPOActor(BasePPOActor):
                     }
                     append_to_dict(metrics, data)
 
+                if entropy_grads is not None:
+                    self._accumulate_param_grads(entropy_grads)
                 grad_norm = self._optimizer_step()
                 data = {f"actor/{wg_id}/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, data)
