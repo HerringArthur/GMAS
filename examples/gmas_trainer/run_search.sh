@@ -44,7 +44,7 @@ fi
 
 ###################### Algorithm Configurations #################
 algorithm=grpo
-group_size=5
+group_size=8
 group_by_agent_id=False # Custom credit groups roles by task/role and Router choices by task/prefix.
 credit_mode=router_subagent
 # Role calls observed in only one rollout of a question fall back to the
@@ -105,7 +105,8 @@ run_with_trainer_log gmas "$MODE" python3 -m verl.trainer.main_ppo --config-name
     actor_rollout_ref.model.use_remove_padding=True \
     ++actor_rollout_ref.actor.response_only_logits=True \
     actor_rollout_ref.actor.use_adaptive_ppo_mini_batch_size=True \
-    actor_rollout_ref.actor.ppo_mini_update_num=5 \
+    actor_rollout_ref.actor.ppo_mini_update_num=3 \
+    actor_rollout_ref.actor.use_dynamic_bsz=True \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null \
     +agent.agent_specific_parameters.actor.ppo_micro_batch_size_per_gpu=$actor_ppo_micro_batch_size_per_gpu \
     actor_rollout_ref.actor.use_kl_loss=False \
