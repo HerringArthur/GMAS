@@ -47,6 +47,9 @@ algorithm=grpo
 group_size=5
 group_by_agent_id=False # Custom credit groups roles by task/role and Router choices by task/prefix.
 credit_mode=router_subagent
+# Role calls observed in only one rollout of a question fall back to the
+# question-level GRPO baseline instead of receiving zero credit.
+credit_singleton_fallback=True
 norm_adv_by_std_in_grpo=True
 # Match the DrMAS default; when enabled, KL is a separate token-level penalty.
 use_kl_in_reward=False
@@ -128,6 +131,7 @@ run_with_trainer_log gmas "$MODE" python3 -m verl.trainer.main_ppo --config-name
     actor_rollout_ref.actor.invalid_action_penalty_coef=0.1 \
     algorithm.group_by_agent_id=$group_by_agent_id \
     algorithm.credit_mode=$credit_mode \
+    algorithm.credit_singleton_fallback=$credit_singleton_fallback \
     algorithm.norm_adv_by_std_in_grpo=$norm_adv_by_std_in_grpo \
     algorithm.use_kl_in_reward=$use_kl_in_reward \
     algorithm.filter_groups.enable=$filter_groups_enable \
