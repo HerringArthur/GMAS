@@ -25,6 +25,7 @@ def load_credit():
         "to_hashable", "_normalize_group_scalar", "_normalize_prefix_key",
         "build_router_subagent_group_index", "attach_training_rewards_to_group_index",
         "compute_subagent_credit", "compute_router_credit", "compute_router_subagent_credit",
+        "_question_reward_stats",
         "normalize_router_subagent_credit", "build_token_level_credit_advantage",
         "build_router_subagent_group_index_from_batch",
     }
@@ -61,7 +62,7 @@ def metadata(rows):
             for key in rows[0]}
 
 
-def statistics(rows, normalize=False, rewards=None):
+def statistics(rows, normalize=False, rewards=None, singleton_fallback=False):
     if rewards is None:
         rewards = [item["episode_rewards"] for item in rows]
     batch = SimpleNamespace(
@@ -69,7 +70,7 @@ def statistics(rows, normalize=False, rewards=None):
         batch={"token_level_scores": training_support.tensor([[0.0, reward] for reward in rewards])},
     )
     groups = core.build_router_subagent_group_index_from_batch(batch)
-    credits = core.compute_router_subagent_credit(groups)
+    credits = core.compute_router_subagent_credit(groups, singleton_fallback=singleton_fallback)
     normalized = core.normalize_router_subagent_credit(groups, credits, norm_adv_by_std_in_grpo=normalize)
     return groups, credits, normalized
 
@@ -121,6 +122,53 @@ class RoleCreditTests(unittest.TestCase):
         self.assertAlmostEqual(credits["subagent_group_baselines"][("Q1", "SEARCH")], 0.4)
         np.testing.assert_allclose(list(normalized["subagent_row_advantages"].values()),
                                    np.array([0.5, -0.5]) / (0.5 + 1e-6))
+
+    def test_singleton_role_group_falls_back_to_question_baseline(self):
+        rows = [
+            row("ANSWER", "T1", 1),
+            row("ANSWER", "T2", 0),
+            row("ANSWER", "T3", 0),
+            row("ANSWER", "T4", 1),
+            row("ANSWER", "T5", 0),
+            row("VERIFY", "T3", 0),
+        ]
+        groups, credits, normalized = statistics(
+            rows,
+            normalize=True,
+            rewards=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            singleton_fallback=True,
+        )
+        key = ("Q1", "VERIFY")
+        self.assertEqual(len(groups["subagent_groups"][key]), 1)
+
+        trajectory_rewards = [1.0, 0.0, 0.0, 1.0, 0.0]
+        baseline = sum(trajectory_rewards) / len(trajectory_rewards)
+        std = math.sqrt(sum((value - baseline) ** 2 for value in trajectory_rewards) / len(trajectory_rewards))
+
+        self.assertAlmostEqual(credits["subagent_group_baselines"][key], baseline)
+        self.assertAlmostEqual(credits["subagent_std_overrides"][key], std)
+        self.assertAlmostEqual(
+            normalized["subagent_row_advantages"][5],
+            (0.0 - baseline) / (std + 1e-6),
+        )
+
+    def test_singleton_fallback_disabled_keeps_zero_credit(self):
+        rows = [
+            row("ANSWER", "T1", 1),
+            row("ANSWER", "T2", 0),
+            row("ANSWER", "T3", 0),
+            row("ANSWER", "T4", 1),
+            row("ANSWER", "T5", 0),
+            row("VERIFY", "T3", 0),
+        ]
+        _, credits, normalized = statistics(
+            rows,
+            normalize=True,
+            rewards=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            singleton_fallback=False,
+        )
+        self.assertEqual(credits["subagent_group_baselines"][("Q1", "VERIFY")], 0.0)
+        self.assertEqual(normalized["subagent_row_advantages"][5], 0.0)
 
     def test_router_credit_uses_action_means_and_ignores_padding_copies(self):
         rows = [

@@ -345,7 +345,7 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
-def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, group_by_agent_id=False, credit_mode="standard", step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
+def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, group_by_agent_id=False, credit_mode="standard", credit_singleton_fallback=False, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
     """Compute advantage estimates for policy optimization.
 
     This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
@@ -408,7 +408,10 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             # penalties, before normalization. KL remains a separate token-level
             # adjustment below and must not be included in the credit input.
             group_index = core_algos.build_router_subagent_group_index_from_batch(data)
-            credit_result = core_algos.compute_router_subagent_credit(group_index)
+            credit_result = core_algos.compute_router_subagent_credit(
+                group_index,
+                singleton_fallback=credit_singleton_fallback,
+            )
             normalized_credit = core_algos.normalize_router_subagent_credit(
                 group_index,
                 credit_result,
@@ -1569,6 +1572,7 @@ class RayPPOTrainer:
                             norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)  # GRPO adv normalization factor
                             group_by_agent_id = self.config.algorithm.get("group_by_agent_id", False) #
                             credit_mode = self.config.algorithm.get("credit_mode", "standard")
+                            credit_singleton_fallback = self.config.algorithm.get("credit_singleton_fallback", True)
 
                             batch = compute_advantage(
                                 batch,
@@ -1579,6 +1583,7 @@ class RayPPOTrainer:
                                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                                 group_by_agent_id=group_by_agent_id,
                                 credit_mode=credit_mode,
+                                credit_singleton_fallback=credit_singleton_fallback,
                                 multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                                 use_pf_ppo=self.config.algorithm.use_pf_ppo,
                                 pf_ppo_reweight_method=self.config.algorithm.pf_ppo.reweight_method,

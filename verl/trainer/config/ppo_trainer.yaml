@@ -247,6 +247,10 @@ algorithm:
   norm_adv_by_std_in_grpo: True
   group_by_agent_id: False # Whether to group by both uid and agent_id in group-aware advantage computation (Dr. MAS)
   credit_mode: standard # [standard, router_subagent]
+  # A role called by only one rollout of a question has no within-group
+  # variance, so its credit would be exactly zero. Fall back to the
+  # question-level GRPO baseline for those groups instead.
+  credit_singleton_fallback: True
   use_kl_in_reward: False
   kl_penalty: kl  # how to estimate kl divergence
   kl_ctrl:

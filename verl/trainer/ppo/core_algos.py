@@ -288,21 +288,65 @@ def attach_training_rewards_to_group_index(
     }
 
 
-def compute_subagent_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
+def _question_reward_stats(
+    group_index: Dict[str, Any],
+    unit_rewards: Dict[Tuple[Any, ...], Any],
+) -> Dict[Any, Tuple[float, float]]:
+    """Per-question reward mean and population std over distinct trajectories.
+
+    Role groups are keyed by ``(uid, role)`` and their units by
+    ``(traj_uid, rollout_row_id)``. A trajectory that called the same role more
+    than once contributes once, and every row of a trajectory carries the same
+    episode reward, so the first unit seen per ``(uid, traj_uid)`` is enough.
+    """
+    rewards_by_uid: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
+    for group_key, response_units in group_index["subagent_groups"].items():
+        uid = group_key[0]
+        for response_key in response_units:
+            rewards_by_uid[uid].setdefault(response_key[0], unit_rewards[(group_key, response_key)])
+
+    stats: Dict[Any, Tuple[float, float]] = {}
+    for uid, rewards in rewards_by_uid.items():
+        values = list(rewards.values())
+        mean = sum(values) / len(values)
+        variance = sum((value - mean) ** 2 for value in values) / len(values)
+        stats[uid] = (mean, math.sqrt(variance))
+    return stats
+
+
+def compute_subagent_credit(
+    group_index: Dict[str, Any],
+    singleton_fallback: bool = False,
+) -> Dict[str, Any]:
     """Compute task-and-role-relative credit with equal weight per real call.
 
     The group mean is computed across distinct responses in each ``(uid, role)``
     group. Padding copies count once. Each response receives its own reward
     minus that mean; this function does not broadcast credit to tokens.
+
+    With ``singleton_fallback``, a role that only one response in a question
+    called cannot be compared against its own group: the group mean is that
+    response, so its credit would be exactly zero and the call would never
+    learn. Those groups instead use the question-level mean and std over
+    distinct trajectories, which is the baseline standard GRPO would give that
+    response. The std is carried out so normalization can use it.
     """
     unit_rewards = group_index["subagent_unit_rewards"]
+    question_stats = (
+        _question_reward_stats(group_index, unit_rewards) if singleton_fallback else {}
+    )
     unit_credits: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
     group_baselines: Dict[Tuple[Any, ...], Any] = {}
+    std_overrides: Dict[Tuple[Any, ...], float] = {}
     row_credits: Dict[int, Any] = {}
 
     for group_key, response_units in group_index["subagent_groups"].items():
         rewards = [unit_rewards[(group_key, response_key)] for response_key in response_units]
-        baseline = sum(rewards) / len(rewards)
+        if singleton_fallback and len(response_units) == 1:
+            baseline, std = question_stats[group_key[0]]
+            std_overrides[group_key] = std
+        else:
+            baseline = sum(rewards) / len(rewards)
         group_baselines[group_key] = baseline
         for response_key, row_indices in response_units.items():
             credit = unit_rewards[(group_key, response_key)] - baseline
@@ -313,6 +357,7 @@ def compute_subagent_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "subagent_unit_credits": unit_credits,
         "subagent_group_baselines": group_baselines,
+        "subagent_std_overrides": std_overrides,
         "subagent_row_credits": row_credits,
     }
 
@@ -373,10 +418,13 @@ def compute_router_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def compute_router_subagent_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
+def compute_router_subagent_credit(
+    group_index: Dict[str, Any],
+    singleton_fallback: bool = False,
+) -> Dict[str, Any]:
     """Compute both credit tables without mutating the training batch."""
     return {
-        **compute_subagent_credit(group_index),
+        **compute_subagent_credit(group_index, singleton_fallback=singleton_fallback),
         **compute_router_credit(group_index),
     }
 
@@ -400,10 +448,16 @@ def normalize_router_subagent_credit(
     subagent_unit_advantages: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
     subagent_group_stds: Dict[Tuple[Any, ...], Any] = {}
     subagent_row_advantages: Dict[int, Any] = {}
+    # Singleton groups fall back to the question-level std, since a group with
+    # one member has no within-group spread to normalize against.
+    std_overrides = credit_result.get("subagent_std_overrides", {})
     for group_key, response_units in group_index["subagent_groups"].items():
-        credits = [subagent_unit_credits[(group_key, response_key)] for response_key in response_units]
-        variance = sum(credit * credit for credit in credits) / len(credits)
-        std = math.sqrt(variance)
+        if group_key in std_overrides:
+            std = std_overrides[group_key]
+        else:
+            credits = [subagent_unit_credits[(group_key, response_key)] for response_key in response_units]
+            variance = sum(credit * credit for credit in credits) / len(credits)
+            std = math.sqrt(variance)
         subagent_group_stds[group_key] = std
         scale = std + epsilon if norm_adv_by_std_in_grpo else 1.0
         for response_key, row_indices in response_units.items():
