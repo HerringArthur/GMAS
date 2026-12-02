@@ -91,17 +91,21 @@ def shape_episode_rewards(
     truncation_flags: Sequence[float],
     decision_cost: float = 0.0,
     truncation_penalty: float = 0.0,
+    wrong_answer_penalty: float = 0.0,
 ) -> np.ndarray:
     """Subtract the shaping terms from each trajectory's total reward.
 
+    ``wrong_answer_penalty`` charges a trajectory whose final answer did not
+    score 1, so an incorrect submission is worse than an unanswered one only
+    through this explicit term rather than through a transformed base reward.
     ``decision_cost`` prices every Router decision, which makes a redundant
     ``verify`` loop cost something and makes an early submission cheaper than
     one that burns the round budget.  ``truncation_penalty`` applies once to a
-    trajectory that never finishes.  With both at zero the rewards are
+    trajectory that never finishes.  With all three at zero the rewards are
     returned unchanged.
     """
     rewards = np.asarray(episode_rewards, dtype=np.float32).copy()
-    if not decision_cost and not truncation_penalty:
+    if not decision_cost and not truncation_penalty and not wrong_answer_penalty:
         return rewards
     decisions = np.asarray(decision_counts, dtype=np.float32)
     truncated = np.asarray(truncation_flags, dtype=np.float32)
@@ -110,8 +114,13 @@ def shape_episode_rewards(
             "reward shaping expects matching lengths, got "
             f"{rewards.shape}, {decisions.shape} and {truncated.shape}."
         )
+    if wrong_answer_penalty:
+        wrong = (rewards != 1.0).astype(np.float32)
+    else:
+        wrong = np.zeros_like(rewards)
     return (
         rewards
+        - float(wrong_answer_penalty) * wrong
         - float(decision_cost) * decisions
         - float(truncation_penalty) * truncated
     )
@@ -140,14 +149,16 @@ def _read(node: Any, key: str, default: Any = None) -> Any:
 
 
 def read_shaping_settings(config: Any) -> tuple:
-    """Return ``(decision_cost, truncation_penalty)`` from ``env.reward_shaping``.
+    """Return ``(decision_cost, truncation_penalty, wrong_answer_penalty)``.
 
-    Missing keys default to zero so an unconfigured run is unchanged.
+    Both terms are read from ``env.reward_shaping``. Missing keys default to
+    zero so an unconfigured run is unchanged.
     """
     shaping = _read(_read(config, "env"), "reward_shaping")
     if shaping is None:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     return (
         float(_read(shaping, "decision_cost", 0.0) or 0.0),
         float(_read(shaping, "truncation_penalty", 0.0) or 0.0),
+        float(_read(shaping, "wrong_answer_penalty", 0.0) or 0.0),
     )

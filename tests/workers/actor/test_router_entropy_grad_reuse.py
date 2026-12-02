@@ -88,6 +88,43 @@ def test_accumulate_creates_gradients_that_are_missing():
     )
 
 
+def test_clip_gradients_returns_the_preclip_norm_and_scales():
+    actor = _make_actor()
+    _fill_grads(actor, 1.0)
+    total = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
+
+    returned = float(actor._clip_gradients(0.1))
+    clipped = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
+
+    assert abs(returned - total) < 1e-4
+    assert clipped <= 0.1 + 1e-5
+
+
+def test_entropy_budget_bounds_the_regulariser_gradient():
+    actor = _make_actor()
+    actor.config = {"router_entropy_grad_clip": 0.1}
+    _fill_grads(actor, 1.0)
+
+    metrics = {}
+    actor._clip_router_entropy_grads(metrics, "wg")
+
+    clipped = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
+    assert clipped <= 0.1 + 1e-5
+    assert "actor/wg/router_entropy_grad_norm" in metrics
+
+
+def test_entropy_budget_can_be_disabled():
+    actor = _make_actor()
+    actor.config = {"router_entropy_grad_clip": 0.0}
+    _fill_grads(actor, 1.0)
+    before = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
+
+    actor._clip_router_entropy_grads({}, "wg")
+
+    after = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
+    assert abs(after - before) < 1e-6
+
+
 def test_replay_does_not_alias_the_snapshot():
     actor = _make_actor()
     _fill_grads(actor, 1.0)

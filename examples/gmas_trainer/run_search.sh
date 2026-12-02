@@ -72,7 +72,8 @@ max_loop_num=4 # Router/role collaboration rounds per environment step.
 # Termination shaping. Without it a submitted answer is worth the same as one
 # recovered by the round budget, and a redundant verify() costs nothing.
 # Set both to 0 to use only the Router outcome reward (+1 for correct, -0.2 otherwise).
-reward_decision_cost=0.02 # Per Router decision; 16 decisions cost at most 0.32.
+reward_wrong_answer_penalty=0.2 # Once per trajectory whose submitted answer does not score 1.
+reward_decision_cost=0.05 # Per Router decision; the 4-decision budget costs at most 0.2.
 reward_truncation_penalty=0.2 # Once per trajectory that never calls finish().
 
 # Per-agent overrides, ordered as Router, SEARCH, VERIFY, ANSWER.
@@ -141,6 +142,7 @@ run_with_trainer_log gmas "$MODE" python3 -m verl.trainer.main_ppo --config-name
     env.search.search_url="$search_url" \
     ++env.search.batch_size=64 \
     env.max_steps=$max_turn \
+    env.reward_shaping.wrong_answer_penalty=$reward_wrong_answer_penalty \
     env.reward_shaping.decision_cost=$reward_decision_cost \
     env.reward_shaping.truncation_penalty=$reward_truncation_penalty \
     env.rollout.n=$group_size \

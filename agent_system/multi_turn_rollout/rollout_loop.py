@@ -132,17 +132,19 @@ class TrajectoryCollector:
         # success evaluation have consumed the unshaped rewards. The shaped
         # scalar is written to the Router rows only; role rows keep the raw EM
         # so SubAgent credit stays a pure answer-quality comparison.
-        decision_cost, truncation_penalty = read_shaping_settings(self.config)
+        decision_cost, truncation_penalty, wrong_answer_penalty = read_shaping_settings(self.config)
+        # Router and role rows start from the same {0, 1} environment score.
+        # Every extra term -- wrong-answer penalty, per-decision cost,
+        # truncation penalty -- is applied here explicitly instead of being
+        # folded into a Router-only transform of the base reward.
         router_outcomes = episode_rewards
-        if self.config.env.env_name == "search":
-            # Search EM is binary. Empty submissions and incorrect answers both score zero.
-            router_outcomes = np.where(episode_rewards == 1, 1.0, -0.2)
         shaped_rewards = shape_episode_rewards(
             router_outcomes,
             router_decision_counts(total_batch_list),
             truncation_flags(total_batch_list),
             decision_cost=decision_cost,
             truncation_penalty=truncation_penalty,
+            wrong_answer_penalty=wrong_answer_penalty,
         )
 
         effective_batch = []

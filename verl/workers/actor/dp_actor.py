@@ -336,15 +336,35 @@ class DataParallelPPOActor(BasePPOActor):
 
             return entropy, log_probs
 
+    def _clip_gradients(self, max_norm):
+        """Clip the actor's current gradients and return the pre-clip norm.
+
+        Shared by the PPO step and by the router-entropy term, which is clipped
+        on its own so the two objectives do not compete for one budget.
+        """
+        if isinstance(self.actor_module, FSDP):
+            return self.actor_module.clip_grad_norm_(max_norm=max_norm)
+        if isinstance(self.actor_module, FSDPModule):
+            return fsdp2_clip_grad_norm_(self.actor_module.parameters(), max_norm=max_norm)
+        return torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=max_norm)
+
+    def _clip_router_entropy_grads(self, metrics, wg_id):
+        """Bound the router-entropy gradient before it joins the PPO gradient.
+
+        PPO and the regulariser are clipped separately. Sharing one clip meant
+        a large entropy gradient scaled the PPO direction down by the same
+        factor; a dedicated budget keeps the entropy contribution bounded.
+        """
+        budget = self.config.get("router_entropy_grad_clip", 0.1)
+        if budget is None or float(budget) <= 0:
+            return
+        norm = self._clip_gradients(float(budget))
+        append_to_dict(metrics, {f"actor/{wg_id}/router_entropy_grad_norm": float(norm)})
+
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
 
-        if isinstance(self.actor_module, FSDP):
-            grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
-        elif isinstance(self.actor_module, FSDPModule):
-            grad_norm = fsdp2_clip_grad_norm_(self.actor_module.parameters(), max_norm=self.config.grad_clip)
-        else:
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=self.config.grad_clip)
+        grad_norm = self._clip_gradients(self.config.grad_clip)
 
         # if grad_norm is not finite, skip the update
         if not torch.isfinite(grad_norm):
@@ -636,6 +656,7 @@ class DataParallelPPOActor(BasePPOActor):
             if router_entropy_enabled and router_entropy_once:
                 self.actor_optimizer.zero_grad()
                 append_to_dict(metrics, self._router_entropy_step(full_data, temperature))
+                self._clip_router_entropy_grads(metrics, wg_id)
                 entropy_grads = self._snapshot_param_grads()
                 self.actor_optimizer.zero_grad()
 

@@ -291,19 +291,22 @@ def attach_training_rewards_to_group_index(
 def _question_reward_stats(
     group_index: Dict[str, Any],
     unit_rewards: Dict[Tuple[Any, ...], Any],
+    groups_key: str = "subagent_groups",
 ) -> Dict[Any, Tuple[float, float]]:
     """Per-question reward mean and population std over distinct trajectories.
 
-    Role groups are keyed by ``(uid, role)`` and their units by
-    ``(traj_uid, rollout_row_id)``. A trajectory that called the same role more
-    than once contributes once, and every row of a trajectory carries the same
-    episode reward, so the first unit seen per ``(uid, traj_uid)`` is enough.
+    Works for both group tables: role groups are keyed by ``(uid, role)`` with
+    units ``(traj_uid, rollout_row_id)``, router groups by ``(uid, prefix)``
+    with units ``(traj_uid, env_step, rollout_row_id)``. In both cases the unit
+    key starts with ``traj_uid`` and every unit of one trajectory carries the
+    same episode reward, so the first unit seen per ``(uid, traj_uid)`` is
+    enough to count that trajectory once.
     """
     rewards_by_uid: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
-    for group_key, response_units in group_index["subagent_groups"].items():
+    for group_key, units in group_index[groups_key].items():
         uid = group_key[0]
-        for response_key in response_units:
-            rewards_by_uid[uid].setdefault(response_key[0], unit_rewards[(group_key, response_key)])
+        for unit_key in units:
+            rewards_by_uid[uid].setdefault(unit_key[0], unit_rewards[(group_key, unit_key)])
 
     stats: Dict[Any, Tuple[float, float]] = {}
     for uid, rewards in rewards_by_uid.items():
@@ -362,50 +365,60 @@ def compute_subagent_credit(
     }
 
 
-def compute_router_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
-    """Compute empirical action-relative credit for deduplicated Router units.
+def compute_router_credit(
+    group_index: Dict[str, Any],
+    singleton_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Compute response-relative credit for deduplicated Router units.
 
-    For each ``(uid, parent_prefix_key)`` group, every distinct decision
-    contributes once to the empirical action frequency and action mean reward. The
-    baseline is the frequency-weighted action mean.  ``FINISH`` is treated as a
-    regular action because it is already stored in ``selected_action``.
+    Every distinct decision in a ``(uid, parent_prefix_key)`` group receives
+    its own trajectory reward minus the group mean. Grouping by prefix keeps
+    the comparison between trajectories that made the same routing choices so
+    far; unlike action-level credit, a group where every trajectory picked the
+    same action still yields credit whenever their outcomes differ.
+
+    With ``singleton_fallback``, a decision whose prefix occurs in only one
+    trajectory cannot be compared inside its own group (the mean is that
+    trajectory's own reward), so it falls back to the question-level mean and
+    std over distinct trajectories.
+
+    ``router_action_statistics`` is retained for diagnostics and no longer
+    enters the credit.
     """
     unit_rewards = group_index["router_unit_rewards"]
+    question_stats = (
+        _question_reward_stats(group_index, unit_rewards, groups_key="router_groups")
+        if singleton_fallback else {}
+    )
     unit_credits: Dict[Tuple[Any, ...], Any] = {}
     group_baselines: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
+    std_overrides: Dict[Tuple[Any, ...], float] = {}
     action_statistics: Dict[Tuple[Any, Tuple[Any, ...]], Dict[Any, Dict[str, Any]]] = {}
     row_credits: Dict[int, Any] = {}
 
     for group_key, decision_units in group_index["router_groups"].items():
+        rewards = [unit_rewards[(group_key, decision_key)] for decision_key in decision_units]
+        baseline = sum(rewards) / len(rewards)
+        if singleton_fallback and len(decision_units) == 1:
+            baseline, std = question_stats[group_key[0]]
+            std_overrides[group_key] = std
+
         action_rewards: Dict[Any, List[Any]] = defaultdict(list)
         for decision_key, unit in decision_units.items():
-            action = unit["selected_action"]
-            action_rewards[action].append(unit_rewards[(group_key, decision_key)])
-
-        total_decisions = sum(len(rewards) for rewards in action_rewards.values())
-        action_stats: Dict[Any, Dict[str, Any]] = {}
-        baseline = 0.0
-        for action, rewards in action_rewards.items():
-            count = len(rewards)
-            probability = count / total_decisions
-            mean_reward = sum(rewards) / count
-            action_stats[action] = {
-                "count": count,
-                "probability": probability,
-                "mean_reward": mean_reward,
+            action_rewards[unit["selected_action"]].append(unit_rewards[(group_key, decision_key)])
+        action_statistics[group_key] = {
+            action: {
+                "count": len(action_values),
+                "probability": len(action_values) / len(rewards),
+                "mean_reward": sum(action_values) / len(action_values),
             }
-            baseline += probability * mean_reward
+            for action, action_values in action_rewards.items()
+        }
 
         group_baselines[group_key] = baseline
-        action_statistics[group_key] = action_stats
-
         for decision_key, unit in decision_units.items():
             unit_key = (group_key, decision_key)
-            # Router credit is action-level: every decision choosing the
-            # same action receives S_j - baseline, rather than its own
-            # adjusted response reward minus the baseline.
-            action = unit["selected_action"]
-            credit = action_stats[action]["mean_reward"] - baseline
+            credit = unit_rewards[unit_key] - baseline
             unit_credits[unit_key] = credit
             for row_index in unit["row_indices"]:
                 row_credits[row_index] = credit
@@ -413,6 +426,7 @@ def compute_router_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "router_unit_credits": unit_credits,
         "router_group_baselines": group_baselines,
+        "router_std_overrides": std_overrides,
         "router_action_statistics": action_statistics,
         "router_row_credits": row_credits,
     }
@@ -425,7 +439,7 @@ def compute_router_subagent_credit(
     """Compute both credit tables without mutating the training batch."""
     return {
         **compute_subagent_credit(group_index, singleton_fallback=singleton_fallback),
-        **compute_router_credit(group_index),
+        **compute_router_credit(group_index, singleton_fallback=singleton_fallback),
     }
 
 
@@ -438,9 +452,10 @@ def normalize_router_subagent_credit(
     """Normalize SubAgent and Router credit within their own statistical groups.
 
     Role standard deviations use equally weighted real-call credits within each
-    ``(uid, role)`` group. Router standard deviations use the empirical action
-    probabilities within each ``(uid, parent_prefix_key)`` group. No response
-    row duplication is used when calculating either scale.
+    ``(uid, role)`` group. Router standard deviations use the equally weighted
+    decision credits within each ``(uid, parent_prefix_key)`` group, matching
+    the response-level credit. No response row duplication is used when
+    calculating either scale.
     """
     subagent_unit_credits = credit_result["subagent_unit_credits"]
     router_unit_credits = credit_result["router_unit_credits"]
@@ -470,22 +485,21 @@ def normalize_router_subagent_credit(
     router_unit_advantages: Dict[Tuple[Any, ...], Any] = {}
     router_group_stds: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
     router_row_advantages: Dict[int, Any] = {}
+    # Singleton groups fall back to the question-level std, matching the
+    # question-level baseline used for their credit.
+    router_std_overrides = credit_result.get("router_std_overrides", {})
     for group_key, decision_units in group_index["router_groups"].items():
-        action_stats = credit_result["router_action_statistics"][group_key]
-        variance = sum(
-            stats["probability"] * (stats["mean_reward"] - credit_result["router_group_baselines"][group_key]) ** 2
-            for stats in action_stats.values()
-        )
-        std = math.sqrt(variance)
+        if group_key in router_std_overrides:
+            std = router_std_overrides[group_key]
+        else:
+            credits = [router_unit_credits[(group_key, decision_key)] for decision_key in decision_units]
+            variance = sum(credit * credit for credit in credits) / len(credits)
+            std = math.sqrt(variance)
         router_group_stds[group_key] = std
         scale = std + epsilon if norm_adv_by_std_in_grpo else 1.0
         for decision_key, unit in decision_units.items():
             unit_key = (group_key, decision_key)
-            action = unit["selected_action"]
-            advantage = (
-                action_stats[action]["mean_reward"]
-                - credit_result["router_group_baselines"][group_key]
-            ) / scale
+            advantage = router_unit_credits[unit_key] / scale
             router_unit_advantages[unit_key] = advantage
             for row_index in unit["row_indices"]:
                 router_row_advantages[row_index] = advantage

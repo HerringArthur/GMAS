@@ -97,6 +97,27 @@ class ShapingTests(unittest.TestCase):
         )
         np.testing.assert_allclose(shaped, [0.95, 0.6], rtol=1e-6)
 
+    def test_wrong_answer_penalty_charges_only_incorrect_trajectories(self):
+        shaped = shaping.shape_episode_rewards(
+            [1.0, 0.0],
+            decision_counts=[0.0, 0.0],
+            truncation_flags=[0.0, 0.0],
+            wrong_answer_penalty=0.2,
+        )
+        np.testing.assert_allclose(shaped, [1.0, -0.2], rtol=1e-6)
+
+    def test_wrong_answer_penalty_combines_with_other_terms(self):
+        shaped = shaping.shape_episode_rewards(
+            [1.0, 0.0],
+            decision_counts=[2.0, 4.0],
+            truncation_flags=[0.0, 1.0],
+            decision_cost=0.05,
+            truncation_penalty=0.2,
+            wrong_answer_penalty=0.2,
+        )
+        # 1 - 0.05*2 = 0.9 ; 0 - 0.2 - 0.05*4 - 0.2 = -0.6
+        np.testing.assert_allclose(shaped, [0.9, -0.6], rtol=1e-6)
+
     def test_truncation_penalty_subtracts_once(self):
         shaped = shaping.shape_episode_rewards(
             [1.0, 0.0],
@@ -164,23 +185,31 @@ class SettingsTests(unittest.TestCase):
         """Stand in for the OmegaConf nodes; only ``get`` is used."""
 
     def test_missing_section_disables_shaping(self):
-        self.assertEqual(shaping.read_shaping_settings(self.Config()), (0.0, 0.0))
+        self.assertEqual(shaping.read_shaping_settings(self.Config()), (0.0, 0.0, 0.0))
 
     def test_missing_keys_default_to_zero(self):
         config = self.Config(env=self.Config(reward_shaping=self.Config()))
-        self.assertEqual(shaping.read_shaping_settings(config), (0.0, 0.0))
+        self.assertEqual(shaping.read_shaping_settings(config), (0.0, 0.0, 0.0))
 
     def test_reads_configured_costs(self):
         config = self.Config(env=self.Config(
-            reward_shaping=self.Config(decision_cost=0.02, truncation_penalty=0.2),
+            reward_shaping=self.Config(decision_cost=0.05, truncation_penalty=0.2),
         ))
-        self.assertEqual(shaping.read_shaping_settings(config), (0.02, 0.2))
+        self.assertEqual(shaping.read_shaping_settings(config), (0.05, 0.2, 0.0))
+
+    def test_reads_wrong_answer_penalty(self):
+        config = self.Config(env=self.Config(
+            reward_shaping=self.Config(
+                decision_cost=0.05, truncation_penalty=0.2, wrong_answer_penalty=0.2,
+            ),
+        ))
+        self.assertEqual(shaping.read_shaping_settings(config), (0.05, 0.2, 0.2))
 
     def test_none_values_fall_back_to_zero(self):
         config = self.Config(env=self.Config(
             reward_shaping=self.Config(decision_cost=None, truncation_penalty=None),
         ))
-        self.assertEqual(shaping.read_shaping_settings(config), (0.0, 0.0))
+        self.assertEqual(shaping.read_shaping_settings(config), (0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":

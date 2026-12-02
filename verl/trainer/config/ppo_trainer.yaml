@@ -59,6 +59,8 @@ actor_rollout_ref:
     entropy_coeff: 0.001
     router_entropy_tau: null    # τ：题目平均动作熵下限（null 关闭 router 动作级熵正则）
     router_entropy_beta: 1.0    # β：熵正则强度
+    # 熵正则单独的梯度范数上限。PPO 与熵项分别裁剪；否则熵梯度会把 PPO 的方向按同一比例压小。
+    router_entropy_grad_clip: 0.1
     use_invalid_action_penalty: True
     invalid_action_penalty_coef: 0.1
     use_kl_loss: False # True for GRPO
@@ -343,6 +345,7 @@ env:
   # final reward; both default to 0, which leaves rewards exactly as the
   # environment scored them.
   reward_shaping:
+    wrong_answer_penalty: 0.0 # Applied once when the submitted answer does not score 1.
     decision_cost: 0.0 # Priced per Router decision, so redundant verify loops are not free.
     truncation_penalty: 0.0 # Applied once when a trajectory ends without an explicit finish().
 
