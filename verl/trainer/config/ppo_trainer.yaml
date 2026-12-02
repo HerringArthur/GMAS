@@ -264,7 +264,10 @@ algorithm:
     enable_similarity: False # whether to use similarity-based anchor state grouping in GiGPO (supported for text-only tasks)
     similarity_thresh: 1.0 # similarity threshold for gigpo [0.0, 1.0]
   filter_groups: # DAPO from https://arxiv.org/abs/2503.14476
-    enable: False
+    # On by default: degenerate groups (all rollouts scoring the same) carry
+    # zero advantage under GRPO yet still occupy the token-mean denominator.
+    # Only applies to training rollouts when env.rollout.n > 1.
+    enable: True
     max_num_gen_batches: 10
 
 trainer:

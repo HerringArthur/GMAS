@@ -50,6 +50,9 @@ credit_mode=router_subagent
 norm_adv_by_std_in_grpo=True
 # Match the DrMAS default; when enabled, KL is a separate token-level penalty.
 use_kl_in_reward=False
+# DAPO dynamic sampling: resample groups whose rollouts all share one reward.
+filter_groups_enable=True
+filter_groups_max_num_gen_batches=10
 
 ##################### Agent Configurations #####################
 env_name=search
@@ -127,6 +130,8 @@ run_with_trainer_log gmas "$MODE" python3 -m verl.trainer.main_ppo --config-name
     algorithm.credit_mode=$credit_mode \
     algorithm.norm_adv_by_std_in_grpo=$norm_adv_by_std_in_grpo \
     algorithm.use_kl_in_reward=$use_kl_in_reward \
+    algorithm.filter_groups.enable=$filter_groups_enable \
+    algorithm.filter_groups.max_num_gen_batches=$filter_groups_max_num_gen_batches \
     env.env_name="$env_name" \
     env.seed=0 \
     env.search.search_url="$search_url" \

@@ -467,7 +467,10 @@ def filter_group_data(batch_list : List[Dict],
     batch_size = config.data.train_batch_size
     group_n = config.env.rollout.n
     if group_n <= 1:
-        print("Warning: group_n <= 1, no need to adopt dynamic sampling")
+        # A single-sample group has no reward variance by construction, so
+        # filtering would drop every sample. Leave the batch untouched.
+        print("Warning: group_n <= 1, dynamic sampling skipped")
+        return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
 
     # Handle each group
     keep_indices = np.array([], dtype=np.int64)
