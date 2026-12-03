@@ -202,7 +202,8 @@ class TrajectoryCollector:
         batch_size = len(gen_batch.batch)
         
         # Initial observations from the environment
-        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+        # Dynamic sampling reuses this batch across rollout attempts.
+        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs', None))
 
         if effective_rollout_n > 0: # env grouping
             uid_batch = []
@@ -525,7 +526,8 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
 
         batch_size = len(gen_batch.batch)
 
-        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+        # Dynamic sampling reuses this batch across rollout attempts.
+        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs', None))
         self.multiagent_orchestra.reset()
         
         if effective_rollout_n > 0: # env grouping
