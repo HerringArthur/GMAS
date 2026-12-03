@@ -61,6 +61,22 @@ actor_rollout_ref:
     router_entropy_beta: 1.0    # β：熵正则强度
     # 熵正则单独的梯度范数上限。PPO 与熵项分别裁剪；否则熵梯度会把 PPO 的方向按同一比例压小。
     router_entropy_grad_clip: 0.1
+    # Router action candidates have a different shape from PPO samples. Keep
+    # their scheduling independent so PPO microbatches need not force many
+    # tiny FSDP forward/backward calls. These limits affect memory and should
+    # be reduced on smaller GPUs.
+    router_entropy_micro_batch_size_per_gpu: 8
+    router_entropy_max_token_len_per_gpu: 32768
+    # Reuse causal-prefix logits across actions, including complete multi-token
+    # action probabilities. Automatically falls back for dropout/fused/SP models.
+    router_entropy_share_prefixes: True
+    # Share prompt hidden states across action branches using tree FlashAttention.
+    # Requires CUDA, patched FA2, remove-padding, full attention and static RoPE;
+    # unsupported models retain the ordinary representative-candidate path.
+    router_entropy_share_prompt: True
+    router_entropy_sort_by_length: True
+    # Prune only deterministic scoring paths so probe/backward RNGs still agree.
+    router_entropy_skip_zero_grad: True
     use_invalid_action_penalty: True
     invalid_action_penalty_coef: 0.1
     use_kl_loss: False # True for GRPO

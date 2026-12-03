@@ -21,6 +21,8 @@ import itertools
 import inspect
 import logging
 import os
+import time
+from contextlib import nullcontext
 from typing import Tuple
 
 import torch
@@ -35,6 +37,8 @@ from verl.utils.device import get_device_name, get_torch_device, is_cuda_availab
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.py_functional import append_to_dict
+from verl.utils.router_entropy import plan_action_prefixes, plan_action_tree, plan_token_batches, build_tree_layout
+from verl.utils.router_tree_attention import router_tree_context
 from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import gather_outpus_and_unpad, ulysses_pad_and_slice_inputs, ulysses_pad
@@ -168,6 +172,8 @@ class DataParallelPPOActor(BasePPOActor):
             entropy: # (bs, response_len)
             log_probs: # (bs, response_len)
         """
+        if "router_tree" in micro_batch:
+            return self._forward_router_tree_batch(micro_batch, temperature)
         response_length = micro_batch["responses"].size(-1)
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch:
@@ -253,6 +259,9 @@ class DataParallelPPOActor(BasePPOActor):
                     logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                     logits_rmpad.div_(temperature)
 
+                    if "router_score_tokens" in micro_batch:
+                        return None, self._router_query_log_probs(logits_rmpad, output_indices, micro_batch)
+
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
                     if calculate_entropy:
@@ -330,11 +339,102 @@ class DataParallelPPOActor(BasePPOActor):
                     logits.div_(temperature)
                     if not self.response_only_logits:
                         logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
+                    if "router_score_tokens" in micro_batch:
+                        return None, self._router_query_log_probs(logits, None, micro_batch)
                     log_probs = logprobs_from_logits(logits, micro_batch["responses"])
                     if calculate_entropy:
                         entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
 
             return entropy, log_probs
+
+    def _router_query_log_probs(self, logits, packed_indices, micro_batch):
+        """Read arbitrary next-token probabilities at shared causal prefixes.
+
+        Repeated query positions can have different target tokens; normalize
+        their vocabulary logits once and gather all requested targets.
+        """
+        tokens = micro_batch["router_score_tokens"]
+        if tokens.numel() == 0:
+            # An empty rank still participates in the model backward and FSDP
+            # collectives. The empty view retains the connection to the model.
+            return logits[..., 0].reshape(-1)[:0].float()
+        rows, offsets = micro_batch["router_score_positions"].unbind(-1)
+        if packed_indices is None:
+            positions = rows * logits.shape[1] + offsets
+            flat_logits = logits.reshape(-1, logits.shape[-1])
+        else:
+            seqlen = micro_batch["input_ids"].shape[1]
+            response_len = micro_batch["responses"].shape[1]
+            positions = rows * seqlen + seqlen - response_len - 1 + offsets
+            positions = torch.searchsorted(packed_indices, positions)
+            flat_logits = logits
+        return self._router_multi_target_log_probs(flat_logits, positions, tokens)
+
+    def _router_multi_target_log_probs(self, logits, positions, tokens):
+        # Normalize each distinct causal context once in fp32. Repeated targets
+        # only gather scalars, without duplicating a full vocabulary-sized row.
+        unique, inverse = torch.unique(positions, sorted=True, return_inverse=True)
+        log_probs = torch.log_softmax(logits[unique].float(), dim=-1)
+        return log_probs[inverse, tokens]
+
+    def _prepare_router_prefix_plan(self, sub_batch):
+        """Share prefix logits only for supported deterministic causal models.
+
+        Separate stochastic forwards can use different dropout masks. Sharing
+        those logits would change the entropy objective, so keep the ordinary
+        full-candidate path when model dropout or an unsupported backend is used.
+        """
+        for key in ("entropy_path_indices", "entropy_path_targets", "entropy_trees", "entropy_use_tree"):
+            sub_batch.pop(key, None)
+        if (not self.config.get("router_entropy_share_prefixes", True)
+                or self.use_fused_kernels or self.use_ulysses_sp):
+            return
+        model = getattr(self.actor_module, "_fsdp_wrapped_module", self.actor_module)
+        config = getattr(model, "config", None)
+        if config is None or getattr(config, "model_type", None) not in {"qwen2", "qwen3", "llama"}:
+            return
+        for name in ("attention_dropout", "hidden_dropout", "hidden_dropout_prob", "attention_probs_dropout_prob"):
+            if getattr(config, name, 0.0):
+                return
+        for module in model.modules():
+            if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.p:
+                return
+
+        cand_ids = sub_batch["entropy_cand_ids"]
+        masks = sub_batch["entropy_cand_mask"].to(torch.bool)
+        _, K, M = cand_ids.shape
+        # Copy only the tiny candidate metadata to CPU, once per entropy call.
+        token_rows = cand_ids.detach().cpu().tolist()
+        mask_rows = masks.detach().cpu().tolist()
+        paths, targets, trees = [], [], []
+        for row, (tokens, valid) in enumerate(zip(token_rows, mask_rows)):
+            # The ordinary path also accepts unusual masks with internal gaps.
+            if any(mask != [True] * sum(mask) + [False] * (M - sum(mask)) for mask in valid):
+                return
+            candidates = tuple(tuple(ids[:sum(mask)]) for ids, mask in zip(tokens, valid))
+            trees.append(plan_action_tree(candidates))
+            representatives, queries = plan_action_prefixes(candidates)
+            row_targets = [[[-1] * K for _ in range(M)] for _ in representatives]
+            for path, offset, token, action in queries:
+                row_targets[path][offset][action] = token
+            paths.extend(row * K + action for action in representatives)
+            targets.extend(row_targets)
+        sub_batch["entropy_path_indices"] = torch.tensor(paths, device=cand_ids.device, dtype=torch.long)
+        sub_batch["entropy_path_targets"] = torch.tensor(targets, device=cand_ids.device, dtype=torch.long).reshape(-1, M, K)
+        sub_batch["entropy_trees"] = trees
+        # This backend uses the existing patched FA2 entry point and keeps all
+        # model calls inside FSDP. Other model/backends use representative paths.
+        sub_batch["entropy_use_tree"] = bool(
+            self.config.get("router_entropy_share_prompt", True)
+            and getattr(self, "use_remove_padding", False)
+            and getattr(model, "_router_tree_attention_patched", False)
+            and getattr(config, "_attn_implementation", None) == "flash_attention_2"
+            and not getattr(config, "use_sliding_window", False)
+            and (getattr(config, "sliding_window", None) is None
+                 or getattr(config, "use_sliding_window", None) is False)
+            and not getattr(config, "rope_scaling", None)
+            and is_cuda_available
+        )
 
     def _clip_gradients(self, max_norm):
         """Clip the actor's current gradients and return the pre-clip norm.
@@ -440,63 +540,171 @@ class DataParallelPPOActor(BasePPOActor):
 
         return log_probs, entropys
 
-    def _iter_router_candidate_chunks(self, sub_batch, route_ids):
-        """按候选行 (n*K) 分块，逐块 yield (候选 micro_batch, 候选 mask, 起止)。
+    def _router_chunk_schedule(self, lengths, device):
+        batches = list(plan_token_batches(
+            lengths,
+            int(self.config.get("router_entropy_micro_batch_size_per_gpu", 8)),
+            int(self.config.get("router_entropy_max_token_len_per_gpu", 32768)) * self.ulysses_sequence_parallel_size,
+            self.config.get("router_entropy_sort_by_length", True),
+        ))
+        count = torch.tensor([len(batches)], device=device, dtype=torch.long)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MAX)
+        # FSDP needs matching forward/backward counts, not matching local batch
+        # shapes. Empty local calls use one zero-loss sequence.
+        return batches + [()] * (int(count.item()) - len(batches))
 
-        每行展开成 K 条完整 prompt，长 prompt 下 K 条一次前向会超过 micro_batch token 预算
-        （`max(1,…)` 至少一行、但一行×K 仍超限），故直接按候选行分块：单块候选 token 量 ≤ 预算，
-        固定 microbatch 模式再遵守 ppo_micro_batch_size_per_gpu。分块数只依赖 n（本地行数）与
-        配置，跨卡一致，不破坏 FSDP/Ulysses 归约同步。
+    def _iter_router_tree_chunks(self, sub_batch, route_ids):
+        ids = sub_batch["input_ids"]
+        device = ids.device
+        K = sub_batch["entropy_cand_ids"].shape[1]
+        prompt_len = ids.shape[1] - sub_batch["responses"].shape[1]
+        masks = sub_batch["attention_mask"][:, :prompt_len].bool()
+        prompt_lengths = (masks.sum(-1) + len(route_ids)).tolist()
+        trees = sub_batch["entropy_trees"]
+        active = [i for i, tree in enumerate(trees) if tree[3]]
+        # Bound decoder tokens, as for ordinary candidate batches. Branch KV
+        # gathers are temporary per-layer buffers, not duplicated activations.
+        costs = [prompt_lengths[i] + len(trees[i][0]) for i in active]
+        route = torch.tensor(route_ids, device=device, dtype=torch.long)
+        for slots in self._router_chunk_schedule(costs, device):
+            rows = [active[slot] for slot in slots]
+            selected_trees = [trees[row] for row in rows]
+            selected_lengths = [prompt_lengths[row] for row in rows]
+            if rows:
+                inputs = [torch.cat((ids[row, :prompt_len][masks[row]], route,
+                                     torch.tensor(trees[row][0], device=device, dtype=torch.long))) for row in rows]
+            else:
+                # Dummy ranks must still reach every FSDP forward/backward hook.
+                inputs = [route if route.numel() else ids.new_zeros(1)]
+                selected_lengths = [inputs[0].numel()]
+                selected_trees = [plan_action_tree(())]
+            layout = build_tree_layout(selected_lengths, selected_trees)
+            tree = {key: torch.tensor(layout[key], device=device, dtype=torch.long)
+                    for key in ("prefix_indices", "branch_indices", "branch_keys")}
+            tree.update({key: torch.tensor(layout[key], device=device, dtype=torch.int32)
+                         for key in ("prefix_cu", "branch_cu")})
+            tree.update(
+                branch_q_cu=torch.arange(len(layout["branch_indices"]) + 1, device=device, dtype=torch.int32),
+                max_prefix=max(selected_lengths),
+                max_branch=max((b - a for a, b in zip(layout["branch_cu"], layout["branch_cu"][1:])), default=0),
+                total_tokens=layout["total_tokens"], attention_calls=0,
+            )
+            query_indices = [rows[row] * K + action for row, action in layout["query_actions"]]
+            batch = {
+                "input_ids": torch.cat(inputs).unsqueeze(0),
+                "position_ids": torch.tensor([layout["positions"]], device=device, dtype=torch.long),
+                "router_query_positions": torch.tensor(layout["query_positions"], device=device, dtype=torch.long),
+                "router_score_tokens": torch.tensor(layout["query_tokens"], device=device, dtype=torch.long),
+                "router_score_indices": torch.tensor(query_indices, device=device, dtype=torch.long),
+                "router_tree": tree,
+            }
+            yield batch, None, batch["router_score_indices"]
+
+    def _forward_router_tree_batch(self, batch, temperature):
+        queries = batch["router_query_positions"]
+        keep, inverse = torch.unique(queries, sorted=True, return_inverse=True)
+        # Even an empty rank produces one logit row connected to every layer.
+        if not keep.numel():
+            keep = queries.new_zeros(1)
+        extra = {"logits_to_keep": keep} if self.response_only_logits else {}
+        with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
+            output = self.actor_module(
+                input_ids=batch["input_ids"], position_ids=batch["position_ids"],
+                attention_mask=None, use_cache=False, **extra,
+            )
+            if batch["router_tree"]["attention_calls"] == 0:
+                raise RuntimeError("Router tree FlashAttention hook was not invoked")
+            logits = output.logits.squeeze(0)
+            if not self.response_only_logits:
+                logits = logits[keep]
+            logits = logits / temperature
+            if not queries.numel():
+                return None, logits[:, 0][:0].float()
+            return None, self._router_multi_target_log_probs(logits, inverse, batch["router_score_tokens"])
+
+    def _iter_router_candidate_chunks(self, sub_batch, route_ids):
+        """Score valid candidates in a common schedule across FSDP/SP ranks.
+
+        Candidate batches have their own row/token limits, independent of PPO.
+        Empty candidate slots are removed before scheduling. Ranks with fewer
+        candidates execute zero-loss dummy slots so collective ordering agrees.
+        Returned indices map scores/gradient seeds back to the (row, action)
+        grid; unavailable actions keep their original mask and zero score.
         """
+        if sub_batch.get("entropy_use_tree", False):
+            yield from self._iter_router_tree_chunks(sub_batch, route_ids)
+            return
         input_ids = sub_batch["input_ids"]
         attention_mask = sub_batch["attention_mask"]
         cand_ids = sub_batch["entropy_cand_ids"]            # (n, K, M)
         cand_mask = sub_batch["entropy_cand_mask"].to(torch.bool)
-        n, K, M = cand_ids.shape
+        _, K, M = cand_ids.shape
         resp_len = sub_batch["responses"].size(1)
         prompt_len = input_ids.size(1) - resp_len           # 固定 prompt 区长度 Pmax（已左填充）
         route = torch.tensor(route_ids, device=input_ids.device, dtype=torch.long)  # (R,)
         R = route.size(0)
-        seq_len = prompt_len + R + M
-
-        sp = self.ulysses_sequence_parallel_size
-        max_tokens = self.config.get("ppo_max_token_len_per_gpu", 16384) * sp
-        chunk_cand = max(1, max_tokens // seq_len)          # 单块候选行数（token 预算下限）
-        if not self.config.get("use_dynamic_bsz", False):
-            fixed = self.config.get("ppo_micro_batch_size_per_gpu", None)
-            if fixed:
-                chunk_cand = min(chunk_cand, max(1, int(fixed)))
-
-        for start in range(0, n * K, chunk_cand):
-            end = min(start + chunk_cand, n * K)
-            idx = torch.arange(start, end, device=input_ids.device)
+        shared = "entropy_path_indices" in sub_batch
+        active = sub_batch["entropy_path_indices"] if shared else cand_mask.any(dim=-1).reshape(-1).nonzero(as_tuple=True)[0]
+        # Count the retained span rather than mask.sum(), also covering masks
+        # with internal holes. Only the small scheduling metadata goes to CPU.
+        columns = torch.arange(prompt_len, device=input_ids.device)
+        first = (torch.where(attention_mask[:, :prompt_len].bool(), columns, prompt_len).amin(-1)
+                 if prompt_len else torch.zeros(input_ids.shape[0], device=input_ids.device, dtype=torch.long))
+        lengths = (prompt_len - first[active // K] + R + M).tolist()
+        batches = self._router_chunk_schedule(lengths, input_ids.device)
+        for slots in batches:
+            selected_slots = torch.tensor(slots, device=input_ids.device, dtype=torch.long)
+            selected = active[selected_slots]
+            real_count = selected.numel()
+            batch_rows = max(1, real_count)
+            idx = torch.zeros(batch_rows, device=input_ids.device, dtype=torch.long)
+            idx[:real_count] = selected
             i = idx // K
             c = idx % K
 
-            prompt = input_ids[i, :prompt_len]              # (chunk, P)
-            p_mask = attention_mask[i, :prompt_len]
+            p_mask = attention_mask[i, :prompt_len].clone()
+            p_mask[real_count:] = 0
+            used_columns = p_mask.to(torch.bool).any(dim=0).nonzero(as_tuple=True)[0]
+            first_column = int(used_columns[0].item()) if used_columns.numel() else prompt_len
+            prompt = input_ids[i, first_column:prompt_len]
+            p_mask = p_mask[:, first_column:]
             cid = cand_ids[i, c]                            # (chunk, M)
-            cmask = cand_mask[i, c]
-            cand_input = torch.cat([prompt, route.expand(end - start, R), cid], dim=-1)
+            cmask = cand_mask[i, c].clone()
+            cmask[real_count:] = False
+            cand_input = torch.cat([prompt, route.expand(batch_rows, R), cid], dim=-1)
             cand_attn = torch.cat([
                 p_mask,
-                torch.ones(end - start, R, dtype=p_mask.dtype, device=input_ids.device),
+                torch.ones(batch_rows, R, dtype=p_mask.dtype, device=input_ids.device),
                 cmask.to(p_mask.dtype),
             ], dim=-1)
             cand_pos = compute_position_id_with_mask(cand_attn)  # cumsum(mask)-1，兼容左填充
-            yield ({"input_ids": cand_input, "attention_mask": cand_attn,
-                    "position_ids": cand_pos, "responses": cid},
-                   cmask, start, end)
+            cand_batch = {"input_ids": cand_input, "attention_mask": cand_attn,
+                          "position_ids": cand_pos, "responses": cid}
+            if shared:
+                targets = torch.full((batch_rows, M, K), -1, device=input_ids.device, dtype=torch.long)
+                targets[:real_count] = sub_batch["entropy_path_targets"][selected_slots]
+                query_rows, offsets, actions = (targets >= 0).nonzero(as_tuple=True)
+                cand_batch["router_score_tokens"] = targets[query_rows, offsets, actions]
+                cand_batch["router_score_positions"] = torch.stack([query_rows, offsets], dim=-1)
+                cand_batch["router_score_indices"] = i[query_rows] * K + actions
+            yield cand_batch, cmask, idx
 
     def _forward_router_candidate_z(self, sub_batch, route_ids, temperature):
         """逐候选块前向，返回动作分数 z (n, K)。caller 在 no_grad 下调用时 z 即 detach。"""
-        z_parts = []
-        for cand_batch, cmask, _start, _end in self._iter_router_candidate_chunks(sub_batch, route_ids):
-            _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
-                                                     calculate_entropy=False)   # (chunk, M)
-            z_parts.append((log_probs.float() * cmask).sum(dim=-1))
         n, K, _ = sub_batch["entropy_cand_ids"].shape
-        return torch.cat(z_parts).view(n, K)
+        z = torch.zeros(n * K, device=sub_batch["input_ids"].device, dtype=torch.float32)
+        for cand_batch, cmask, idx in self._iter_router_candidate_chunks(sub_batch, route_ids):
+            with router_tree_context(cand_batch["router_tree"]) if "router_tree" in cand_batch else nullcontext():
+                _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
+                                                         calculate_entropy=False)
+            if "router_score_indices" in cand_batch:
+                idx = cand_batch["router_score_indices"]
+                scores = log_probs
+            else:
+                scores = log_probs.float().masked_fill(~cmask, 0.0).sum(dim=-1)
+            z = z.scatter_add(0, idx, scores)
+        return z.view(n, K)
 
     def _backward_router_candidate_grad(self, sub_batch, route_ids, temperature, grad_z):
         """逐候选块重算前向，用 ∂L/∂z 做种子反传并立即释放该块计算图。
@@ -505,14 +713,37 @@ class DataParallelPPOActor(BasePPOActor):
         候选的图，反传后即释放，避免把全部 n*K 条候选图留到统一 backward（否则反传显存不受
         microbatch 限制）。
         """
-        grad_z_flat = grad_z.reshape(-1)                    # (n*K,)
-        for cand_batch, cmask, start, end in self._iter_router_candidate_chunks(sub_batch, route_ids):
-            _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
-                                                     calculate_entropy=False)   # (chunk, M)
-            z_chunk = (log_probs.float() * cmask).sum(dim=-1)                    # (chunk,)
-            (z_chunk * grad_z_flat[start:end]).sum().backward()
+        # Compact only deterministic models: changing a stochastic chunk's
+        # shape/order would invalidate the probe pass's RNG replay.
+        if ("entropy_path_indices" in sub_batch
+                and self.config.get("router_entropy_skip_zero_grad", True)):
+            sub_batch = dict(sub_batch)
+            sub_batch["entropy_cand_mask"] = sub_batch["entropy_cand_mask"] & (grad_z != 0).unsqueeze(-1)
+            self._prepare_router_prefix_plan(sub_batch)
+        grad_z_flat = grad_z.reshape(-1)
+        calls = 0
+        for cand_batch, cmask, idx in self._iter_router_candidate_chunks(sub_batch, route_ids):
+            # Keep the tree active through backward: gradient checkpointing
+            # recomputes attention inside this context, including FSDP hooks.
+            with router_tree_context(cand_batch["router_tree"]) if "router_tree" in cand_batch else nullcontext():
+                _, log_probs = self._forward_micro_batch(cand_batch, temperature=temperature,
+                                                         calculate_entropy=False)
+                if "router_score_indices" in cand_batch:
+                    idx = cand_batch["router_score_indices"]
+                    z_chunk = log_probs
+                else:
+                    z_chunk = log_probs.float().masked_fill(~cmask, 0.0).sum(dim=-1)
+                (z_chunk * grad_z_flat[idx]).sum().backward()
+            calls += 1
+        return calls
+
+    def _router_timestamp(self):
+        if is_cuda_available or is_npu_available:
+            get_torch_device().synchronize()
+        return time.perf_counter()
 
     def _router_entropy_step(self, data, temperature):
+        started = self._router_timestamp()
         b = data.batch
         route_ids = data.meta_info["router_entropy_route_ids"]
         Q = int(data.meta_info["router_entropy_Q"])            # bug #1：Q 由 driver 下发，不再本地 max
@@ -527,8 +758,39 @@ class DataParallelPPOActor(BasePPOActor):
         weight = b["entropy_weight"].to(torch.float32)          # 非 decision 行 = 0（零梯度）
         qid = b["entropy_qid"].to(torch.long)
         keys = ("input_ids", "attention_mask", "responses", "entropy_cand_ids", "entropy_cand_mask")
-        sub_batch = {k: b[k] for k in keys}
-        cand_valid = b["entropy_cand_mask"].to(torch.bool).any(dim=-1)   # (n_local, K)
+        # Rows with zero entropy weight contribute no score or gradient. Keep
+        # only representative valid decisions, then pad every rank to the
+        # same row count so FSDP/NCCL still execute identical candidate-call
+        # schedules. This removes duplicated padding rows and invalid router
+        # outputs from the expensive candidate forwards without changing the
+        # weighted objective.
+        row_keep = (weight > 0) & b["entropy_cand_mask"].to(torch.bool).any(dim=-1).any(dim=-1)
+        local_rows = torch.tensor([int(row_keep.sum().item())], device=weight.device, dtype=torch.long)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(local_rows, op=torch.distributed.ReduceOp.MAX)
+        target_rows = int(local_rows.item())
+        if target_rows == 0:
+            # All ranks agree on this branch. Normally Q == 0 is handled by
+            # the driver; retain the objective if a zero-weight batch arrives.
+            return {
+                f"actor/{wg_id}/router_entropy_loss": beta * max(tau, 0.0),
+                f"actor/{wg_id}/router_entropy_below_tau": Q if tau > 0 else 0,
+            }
+        row_idx = torch.nonzero(row_keep, as_tuple=False).flatten()
+
+        def _pack_rows(value):
+            selected = value.index_select(0, row_idx)
+            pad_rows = target_rows - selected.shape[0]
+            if pad_rows <= 0:
+                return selected
+            pad_shape = (pad_rows, *selected.shape[1:])
+            return torch.cat([selected, torch.zeros(pad_shape, dtype=value.dtype, device=value.device)], dim=0)
+
+        sub_batch = {k: _pack_rows(b[k]) for k in keys}
+        weight = _pack_rows(weight.unsqueeze(-1)).squeeze(-1)
+        qid = _pack_rows(qid.unsqueeze(-1)).squeeze(-1).to(torch.long)
+        cand_valid = sub_batch["entropy_cand_mask"].to(torch.bool).any(dim=-1)   # (n_local, K)
+        self._prepare_router_prefix_plan(sub_batch)
 
         # bug #3(补丁)：两遍前向须对应同一熵目标。train() 下 dropout 会抽样不同掩码，故记录 RNG 状态、
         # 反传前恢复，让阈值判断与梯度反传使用同一批 dropout 掩码。不能用 eval()——那会连带关掉 Qwen3
@@ -538,12 +800,14 @@ class DataParallelPPOActor(BasePPOActor):
         rng_device = get_torch_device() if is_cuda_available or is_npu_available else None
         device_rng = rng_device.get_rng_state() if rng_device is not None else None
 
+        prepared = self._router_timestamp()
         # (1) no_grad 逐候选块前向得 detach 的 z，聚合题目级平均熵 h̄_q → 阈值开关 m_q
         with torch.no_grad():
             z_all = self._forward_router_candidate_z(sub_batch, route_ids, temperature)
             h_all = _normalized_action_entropy(z_all, cand_valid)
             sum_u_h = torch.zeros(Q, device=weight.device, dtype=torch.float32)
             sum_u_h.scatter_add_(0, qid, weight * h_all)
+        scored = self._router_timestamp()
         if torch.distributed.is_initialized():
             torch.distributed.all_reduce(sum_u_h, op=torch.distributed.ReduceOp.SUM)
             sum_u_h = sum_u_h / sp
@@ -561,7 +825,9 @@ class DataParallelPPOActor(BasePPOActor):
         torch.random.set_rng_state(cpu_rng)
         if device_rng is not None:
             rng_device.set_rng_state(device_rng)
-        self._backward_router_candidate_grad(sub_batch, route_ids, temperature, grad_z)
+        seeded = self._router_timestamp()
+        backward_calls = self._backward_router_candidate_grad(sub_batch, route_ids, temperature, grad_z)
+        finished = self._router_timestamp()
 
         # (3) 日志：真实损失 β/Q Σ max(0, τ − h̄_q)
         with torch.no_grad():
@@ -569,6 +835,24 @@ class DataParallelPPOActor(BasePPOActor):
         return {
             f"actor/{wg_id}/router_entropy_loss": real_loss.item(),
             f"actor/{wg_id}/router_entropy_below_tau": int(m.sum().item()),
+            f"actor/{wg_id}/router_entropy_prefix_sharing": int("entropy_path_indices" in sub_batch),
+            f"actor/{wg_id}/router_entropy_prompt_sharing": int(sub_batch.get("entropy_use_tree", False)),
+            f"actor/{wg_id}/router_entropy_backward_calls": backward_calls,
+            f"actor/{wg_id}/router_entropy_nonzero_grad_candidates": int((grad_z != 0).sum().item()),
+            f"actor/{wg_id}/router_entropy_prepare_seconds": prepared - started,
+            f"actor/{wg_id}/router_entropy_score_seconds": scored - prepared,
+            f"actor/{wg_id}/router_entropy_seed_seconds": seeded - scored,
+            f"actor/{wg_id}/router_entropy_backward_seconds": finished - seeded,
+            f"actor/{wg_id}/router_entropy_total_seconds": finished - started,
+            f"actor/{wg_id}/router_entropy_local_trees": (
+                sum(bool(tree[3]) for tree in sub_batch["entropy_trees"])
+                if sub_batch.get("entropy_use_tree", False) else 0
+            ),
+            f"actor/{wg_id}/router_entropy_local_candidates": int(cand_valid.sum().item()),
+            f"actor/{wg_id}/router_entropy_local_paths": (
+                sub_batch["entropy_path_indices"].numel() if "entropy_path_indices" in sub_batch
+                else int(cand_valid.sum().item())
+            ),
         }
 
     def _snapshot_param_grads(self):
