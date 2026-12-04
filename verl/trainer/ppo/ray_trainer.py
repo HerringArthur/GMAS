@@ -1364,6 +1364,9 @@ class RayPPOTrainer:
                     # batch = batch.union(gen_batch_output)
                     del batch
                     batch = gen_batch_output
+                    # Capture collector-wide counts before worker splitting,
+                    # padding or an empty training batch can alter the data.
+                    metrics.update(batch.meta_info.pop("unfiltered_sampling_metrics", {}))
                     # Worker grouping and padding below destroy chronological call order.
                     metrics.update(compute_rollout_termination_metrics(batch))
                     # Preserve real call identity through padding and reordering.

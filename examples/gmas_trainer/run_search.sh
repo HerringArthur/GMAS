@@ -77,7 +77,7 @@ reward_decision_cost=0.05 # Per Router decision; the 4-decision budget costs at 
 reward_truncation_penalty=0.2 # Once per trajectory that never calls finish().
 
 # Per-agent overrides, ordered as Router, SEARCH, VERIFY, ANSWER.
-actor_optim_lr='[1e-6,1e-6,1e-6,1e-6]'
+actor_optim_lr='[2e-6,2e-6,2e-6,2e-6]'
 actor_ppo_micro_batch_size_per_gpu='[4,4,4,4]'
 
 model_name_tag=$(python -c 'import json, sys; print("_".join(model.rsplit("/", 1)[-1].lower().replace("-", "_") for model in json.loads(sys.argv[1])))' "$model_ids")

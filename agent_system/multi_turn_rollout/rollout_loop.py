@@ -30,6 +30,7 @@ from agent_system.multi_turn_rollout.reward_shaping import (
     shaped_reward_for_row,
     truncation_flags,
 )
+from agent_system.multi_turn_rollout.sampling_metrics import UnfilteredSamplingMetrics
 from agent_system.environments import EnvironmentManagerBase
 from agent_system.agent import BaseOrchestra
 from agent_system.agent.orchestra.router.router_orchestra import update_text_action
@@ -317,6 +318,7 @@ class TrajectoryCollector:
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
             effective_rollout_n: int,
+            sampling_metrics: Optional[UnfilteredSamplingMetrics] = None,
             ) -> DataProto:
         """
         Conduct dynamic rollouts until a target batch size is met. 
@@ -356,6 +358,10 @@ class TrajectoryCollector:
                 envs=envs,
                 effective_rollout_n=effective_rollout_n,
             )
+            # Include all-correct/all-wrong groups and every retry, including
+            # the final attempt where filter_group_data bypasses filtering.
+            if sampling_metrics is not None:
+                sampling_metrics.update(success["success_rate"])
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(batch_list=batch_list,
                                                                                                 episode_rewards=episode_rewards, 
                                                                                                 episode_lengths=episode_lengths, 
@@ -429,6 +435,7 @@ class TrajectoryCollector:
             else:
                 effective_rollout_n = 1
 
+        sampling_metrics = UnfilteredSamplingMetrics(effective_rollout_n)
         if self.config.algorithm.filter_groups.enable and is_train:
             # Dynamic Sampling (for DAPO and Dynamic GiGPO)
             total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings = \
@@ -437,6 +444,7 @@ class TrajectoryCollector:
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 effective_rollout_n=effective_rollout_n,
+                sampling_metrics=sampling_metrics,
             )
         else:
             # Vanilla Sampling   
@@ -447,6 +455,7 @@ class TrajectoryCollector:
                 envs=envs,
                 effective_rollout_n=effective_rollout_n,
             )
+            sampling_metrics.update(total_success["success_rate"])
         assert len(total_batch_list) == len(total_episode_rewards)
         assert len(total_batch_list) == len(total_episode_lengths)
         assert len(total_batch_list) == len(total_traj_uid)
@@ -462,6 +471,7 @@ class TrajectoryCollector:
             traj_uid=total_traj_uid,
             tool_callings=totoal_tool_callings,
         )
+        gen_batch_output.meta_info["unfiltered_sampling_metrics"] = sampling_metrics.compute()
         
         return gen_batch_output
 
