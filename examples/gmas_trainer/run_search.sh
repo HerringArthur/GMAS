@@ -2,7 +2,7 @@
 # Usage: bash examples/gmas_trainer/run_search.sh [train|eval|evaluation] [Hydra overrides...]
 # Activate the Miniforge-based training environment in the sbatch job first.
 # WORK_DIR, DATA_DIR and MODEL_DIR can override the local project paths.
-# Use agent.model_sharing=True for an independent Router and shared SEARCH/VERIFY/ANSWER.
+# By default, the Router is independent and SEARCH/VERIFY/ANSWER share a model.
 
 set -euo pipefail
 set -x
@@ -63,7 +63,7 @@ role_ids='["SEARCH","VERIFY","ANSWER"]'
 agent_ids='["Router Agent","SEARCH","VERIFY","ANSWER"]'
 model_path="${MODEL_DIR:-${WORK_DIR:-$PWD}/model/Qwen2.5-3B-Instruct}"
 model_ids="[\"$model_path\",\"$model_path\",\"$model_path\",\"$model_path\"]"
-model_sharing=False
+model_sharing=True
 
 orchestra_type=router
 max_turn=4 # Environment interactions, including searches.
@@ -110,6 +110,8 @@ run_with_trainer_log gmas "$MODE" python3 -m verl.trainer.main_ppo --config-name
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null \
     +agent.agent_specific_parameters.actor.ppo_micro_batch_size_per_gpu=$actor_ppo_micro_batch_size_per_gpu \
     actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.router_entropy_tau=0.5 \
+    actor_rollout_ref.actor.router_entropy_beta=0.3 \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.fsdp_size=nvlink_pairs \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
