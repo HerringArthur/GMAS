@@ -105,7 +105,7 @@ actor_rollout_ref:
       optimizer_offload: False
       offload_policy: False # only for fsdp2, offload param\grad\optimizer during train
       reshard_after_forward: True # only for fsdp2, [True, False, int between 1 and fsdp_size]
-      fsdp_size: -1
+      fsdp_size: -1 # nvlink_pairs: shard inside verified pairs and replicate across pairs
   ref:
     strategy: fsdp
     fsdp_config:
@@ -137,6 +137,7 @@ actor_rollout_ref:
     enforce_eager: True
     free_cache_engine: True
     load_format: dummy_dtensor  # safetensors (for huge model, and set use_shm=True); dummy_dtensor: randomly init model weight
+    profile_weight_sync: False # time FSDP export and SGLang loading on each rank
     layered_summon: False # for huge model, layered summon can save memory (prevent OOM) but make it slower
     tensor_model_parallel_size: 2
     max_num_batched_tokens: 8192

@@ -102,6 +102,17 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
         extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
 
+        # Optimizer states are local shards. A change from full-world to
+        # pair sharding (or back) requires resharding before training resumes.
+        current_mesh = getattr(self.model, "_device_mesh", None)
+        if current_mesh is not None:
+            saved_mesh = next((v.device_mesh for v in model_state_dict.values() if hasattr(v, "device_mesh")), None)
+            if saved_mesh is not None and not torch.equal(saved_mesh.mesh, current_mesh.mesh):
+                raise ValueError(
+                    f"Checkpoint FSDP mesh {saved_mesh.mesh.tolist()} differs from training mesh "
+                    f"{current_mesh.mesh.tolist()}. Resume with the original FSDP shard size."
+                )
+
         if del_local_after_load:
             try:
                 os.remove(local_model_path) if is_non_local(local_model_path) else None

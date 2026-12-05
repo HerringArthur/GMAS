@@ -78,6 +78,9 @@ device_name = get_device_name()
 
 
 def create_device_mesh(world_size, fsdp_size):
+    if fsdp_size == "nvlink_pairs":
+        # Ray assigns adjacent logical ranks to verified physical peers.
+        fsdp_size = int(os.environ["VERL_RESOLVED_NVLINK_SHARD_SIZE"])
     if fsdp_size < 0 or fsdp_size >= world_size:
         device_mesh = init_device_mesh(device_name, mesh_shape=(world_size,), mesh_dim_names=["fsdp"])
     else:
@@ -499,6 +502,7 @@ class ActorRolloutRefWorker(Worker):
                 offload_param=self._is_offload_param,
                 weight_sync_bucket_mb=self.config.rollout.get("weight_sync_bucket_mb", 0),
                 cache_cpu_weights=self.config.rollout.get("cache_cpu_weights", False),
+                profile_weight_sync=self.config.rollout.get("profile_weight_sync", False),
             )
             log_gpu_memory_usage("After building sharding manager", logger=logger)
 

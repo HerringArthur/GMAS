@@ -1113,9 +1113,13 @@ class RayPPOTrainer:
         if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
             wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
         
+        paired_pool = None
+        if any(OmegaConf.select(cfg, "actor.fsdp_config.fsdp_size") == "nvlink_pairs" for cfg in wg_configs.values()):
+            paired_pool = self.resource_pool_manager.get_resource_pool(Role.ActorRollout)
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             worker_dict_cls = create_colocated_worker_cls(class_dict=class_dict)
-            wg_dict = self.ray_worker_group_cls(resource_pool=resource_pool, ray_cls_with_init=worker_dict_cls, device_name=self.device_name, **wg_kwargs)
+            pool_kwargs = dict(wg_kwargs, nvlink_pair_sharding=True) if resource_pool is paired_pool else wg_kwargs
+            wg_dict = self.ray_worker_group_cls(resource_pool=resource_pool, ray_cls_with_init=worker_dict_cls, device_name=self.device_name, **pool_kwargs)
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
             all_wg.update(spawn_wg)
 

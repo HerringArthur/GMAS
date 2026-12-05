@@ -82,6 +82,29 @@ def sort_placement_group_by_node_ip(pgs: List[PlacementGroup]) -> List[Placement
     return sorted(pgs, key=lambda pg: pg_ip[pg.id])
 
 
+def _nvlink_bundle_orders(pgs, local_size):
+    """Choose the bundle order before assigning global ranks on any node."""
+    from verl.utils.nvlink import paired_bundle_order, probe_nvlink
+
+    if local_size % 2:
+        raise ValueError(f"allocation has {local_size} GPUs per node")
+    probe = ray.remote(num_cpus=0, num_gpus=1)(probe_nvlink)
+    jobs = [
+        [probe.options(scheduling_strategy=PlacementGroupSchedulingStrategy(pg, idx)).remote()
+         for idx in range(local_size)]
+        for pg in pgs
+    ]
+    orders = []
+    for node_jobs in jobs:
+        reports = ray.get(node_jobs)
+        order = paired_bundle_order(reports)
+        logging.warning("NVLink pairs in rank order: %s", [
+            (reports[a][0], reports[b][0]) for a, b in zip(order[::2], order[1::2])
+        ])
+        orders.append(order)
+    return orders
+
+
 class RayResourcePool(ResourcePool):
     def __init__(
         self,
@@ -246,6 +269,7 @@ class RayWorkerGroup(WorkerGroup):
         worker_handles: List[ray.actor.ActorHandle] = None,
         ray_wait_register_center_timeout: int = 300,
         device_name="cuda",
+        nvlink_pair_sharding=False,
         **kwargs,
     ) -> None:
         """Initialize a RayWorkerGroup.
@@ -269,6 +293,7 @@ class RayWorkerGroup(WorkerGroup):
         # if a WorkerGroup is spawned from Colocate WorkerGroup, this indicates which sub-class is binded to this WorkerGroup.
         self.sub_cls_name = ""
         self.device_name = device_name
+        self.nvlink_pair_sharding = nvlink_pair_sharding
 
         if worker_names is not None and (not self.fused_worker_used):
             assert self._is_init_with_detached_workers
@@ -328,9 +353,18 @@ class RayWorkerGroup(WorkerGroup):
 
         rank = -1
         local_world_size = resource_pool.store[0]
-        for pg_idx, pg in enumerate(sort_placement_group_by_node_ip(pgs)):
+        pgs = sort_placement_group_by_node_ip(pgs)
+        orders = [range(local_world_size) for _ in pgs]
+        resolved_shard_size = -1
+        if self.nvlink_pair_sharding and self.device_name == "cuda" and world_size > 1:
+            try:
+                orders = _nvlink_bundle_orders(pgs, local_world_size)
+                resolved_shard_size = 2
+            except ValueError as exc:
+                logging.warning("NVLink pairs unavailable (%s). Using full-world FSDP.", exc)
+        for pg_idx, pg in enumerate(pgs):
             assert local_world_size <= pg.bundle_count, f"when generating for {self.name_prefix}, for the "
-            for local_rank in range(local_world_size):
+            for local_rank, bundle_idx in enumerate(orders[pg_idx]):
                 rank += 1
 
                 # we pass in environment variable at option so that Worker can use environment variable to set
@@ -342,6 +376,8 @@ class RayWorkerGroup(WorkerGroup):
                     "RAY_LOCAL_WORLD_SIZE": str(local_world_size),
                     "RAY_LOCAL_RANK": str(local_rank),
                 }
+                if self.nvlink_pair_sharding:
+                    env_vars["VERL_RESOLVED_NVLINK_SHARD_SIZE"] = str(resolved_shard_size)
                 if rank != 0:
                     env_vars["MASTER_ADDR"] = self._master_addr
                     env_vars["MASTER_PORT"] = self._master_port
@@ -359,7 +395,7 @@ class RayWorkerGroup(WorkerGroup):
                     ray_cls_with_init.update_options({"lifetime": "detached"})
 
                 # create a worker
-                worker = ray_cls_with_init(placement_group=pg, placement_group_bundle_idx=local_rank, use_gpu=use_gpu, num_gpus=num_gpus, device_name=self.device_name)
+                worker = ray_cls_with_init(placement_group=pg, placement_group_bundle_idx=bundle_idx, use_gpu=use_gpu, num_gpus=num_gpus, device_name=self.device_name)
                 self._workers.append(worker)
                 self._worker_names.append(name)
 

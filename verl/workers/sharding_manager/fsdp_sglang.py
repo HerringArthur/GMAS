@@ -16,6 +16,8 @@
 
 import logging
 import os
+from contextlib import nullcontext
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -58,6 +60,7 @@ class FSDPSGLangShardingManager(BaseShardingManager):
         offload_param: bool = False,
         weight_sync_bucket_mb: int = 0,
         cache_cpu_weights: bool = False,
+        profile_weight_sync: bool = False,
     ):
         self.module = module
         self.inference_engine = inference_engine
@@ -69,17 +72,11 @@ class FSDPSGLangShardingManager(BaseShardingManager):
         self.weight_sync_bucket_bytes = int(weight_sync_bucket_mb * 1024**2)
         self.cache_cpu_weights = cache_cpu_weights
         self._cached_cpu_weights = None
+        self.profile_weight_sync = profile_weight_sync
 
-        # Full params
+        # Full GPU snapshots avoid exporting shards only to all-gather each
+        # DTensor again for inference. This requires a full model per rank.
         self.full_params = full_params
-        if full_params and fsdp_version(self.module) == 1:
-            FSDP.set_state_dict_type(self.module, state_dict_type=StateDictType.FULL_STATE_DICT, state_dict_config=FullStateDictConfig())
-        elif fsdp_version(self.module) == 1:
-            FSDP.set_state_dict_type(
-                self.module,
-                state_dict_type=StateDictType.SHARDED_STATE_DICT,
-                state_dict_config=ShardedStateDictConfig(),
-            )
 
         self.tp_size = self.device_mesh["infer_tp"].size()
         self.tp_rank = self.device_mesh["infer_tp"].get_local_rank()
@@ -95,16 +92,41 @@ class FSDPSGLangShardingManager(BaseShardingManager):
         else:
             self.gen_random_states = None
 
+    def _state_dict_context(self):
+        if fsdp_version(self.module) != 1:
+            return nullcontext()
+        if self.full_params:
+            return FSDP.state_dict_type(
+                self.module,
+                StateDictType.FULL_STATE_DICT,
+                FullStateDictConfig(offload_to_cpu=False, rank0_only=False),
+            )
+        return FSDP.state_dict_type(
+            self.module,
+            StateDictType.SHARDED_STATE_DICT,
+            ShardedStateDictConfig(offload_to_cpu=False),
+        )
+
+    def _sync_timestamp(self):
+        if not self.profile_weight_sync:
+            return 0.0
+        torch.cuda.synchronize()
+        return perf_counter()
+
     @GPUMemoryLogger(role="FSDPSGLangShardingManager enter", logger=logger)
     def __enter__(self):
+        started = self._sync_timestamp()
         torch.cuda.empty_cache()
         log_gpu_memory_usage("Before state_dict() in sharding manager memory", logger=logger)
-        if self._cached_cpu_weights is not None:
+        cache_hit = self._cached_cpu_weights is not None
+        if cache_hit:
             params = self._cached_cpu_weights
         else:
             if self.offload_param:
                 load_fsdp_model_to_gpu(self.module)
-            params = self.module.state_dict()
+            # Restore the caller's settings, including on export failure.
+            with self._state_dict_context():
+                params = self.module.state_dict()
             if self.cache_cpu_weights:
                 # Independent storage: FSDP state tensors can alias live actor
                 # parameters. SGLang sleep discards its weights, so every wake
@@ -112,9 +134,12 @@ class FSDPSGLangShardingManager(BaseShardingManager):
                 params = {name: _preprocess_tensor_for_update_weights(value).detach().to("cpu", copy=True)
                           for name, value in params.items()}
                 self._cached_cpu_weights = params
+        exported = self._sync_timestamp()
+        snapshot_allocated = torch.cuda.memory_allocated() if self.profile_weight_sync else 0
         log_gpu_memory_usage("After state_dict() in sharding manager memory", logger=logger)
         # Copy, not share memory
-        self.update_weights(params)
+        stats = self.update_weights(params)
+        updated = self._sync_timestamp()
         log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
 
         del params
@@ -122,6 +147,19 @@ class FSDPSGLangShardingManager(BaseShardingManager):
             offload_fsdp_model_to_cpu(self.module)
         torch.cuda.empty_cache()
         log_gpu_memory_usage("After del state_dict and empty_cache in sharding manager", logger=logger)
+        finished = self._sync_timestamp()
+        if self.profile_weight_sync:
+            logger.warning("SGLang weight sync: %s", {
+                **stats,
+                "rank": dist.get_rank(),
+                "fsdp_version": fsdp_version(self.module),
+                "full_params": self.full_params,
+                "cpu_cache_hit": cache_hit,
+                "state_dict_s": exported - started,
+                "update_weights_s": updated - exported,
+                "total_s": finished - started,
+                "snapshot_allocated_gib": snapshot_allocated / 1024**3,
+            })
 
         # important: need to manually set the random states of each tp to be identical.
         if self.device_mesh is not None:
@@ -150,8 +188,10 @@ class FSDPSGLangShardingManager(BaseShardingManager):
 
         device = torch.cuda.current_device()
         bucket, bucket_bytes = [], 0
+        stats = {"tensors": 0, "payload_bytes": 0, "buckets": 0}
 
         def send(flush_cache):
+            stats["buckets"] += 1
             # Keep GPU storage alive until the synchronous engine RPC returns.
             serialized = [MultiprocessingSerializer.serialize(tensor) for _, tensor in bucket]
             if self.tp_size == 1:
@@ -174,6 +214,8 @@ class FSDPSGLangShardingManager(BaseShardingManager):
         for name, value in params.items():
             tensor = _preprocess_tensor_for_update_weights(value)
             size = tensor.numel() * tensor.element_size()
+            stats["tensors"] += 1
+            stats["payload_bytes"] += size
             if bucket and (not self.weight_sync_bucket_bytes or bucket_bytes + size > self.weight_sync_bucket_bytes):
                 send(False)
                 bucket, bucket_bytes = [], 0
@@ -181,6 +223,7 @@ class FSDPSGLangShardingManager(BaseShardingManager):
             bucket_bytes += size
         if bucket:
             send(True)
+        return stats
 
     def invalidate_weights(self):
         """Called before actor updates/checkpoint loads, including failed ones."""

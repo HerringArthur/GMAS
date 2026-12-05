@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Usage: bash examples/drmas_trainer/run_search.sh [train|eval|evaluation] [Hydra overrides...]
-source ${CONDA_BASE:-$HOME/miniconda3}/etc/profile.d/conda.sh
-conda activate DrMAS
-
+# Slurm wrappers already activate TRAIN_ENV; do not replace it with a named env.
+set -eo pipefail
+if [[ "${DRMAS_SKIP_CONDA_ACTIVATE:-0}" != 1 ]]; then
+    source "${CONDA_BASE:-$HOME/miniconda3}/etc/profile.d/conda.sh"
+    conda activate DrMAS
+fi
 
 set -x
 
@@ -42,7 +45,7 @@ fi
 
 ###################### Algorithm Configurations #################
 algorithm=grpo
-group_size=5
+group_size=8
 group_by_agent_id=True # enable Dr. MAS
 
 ##################### Agent Configurations #####################
@@ -55,7 +58,7 @@ orchestra_type=search
 max_turn=4
 
 # Agent-specific parameter override (only support actor_rollout_ref)
-actor_optim_lr='[1e-6,1e-6,1e-6]'
+actor_optim_lr='[2e-6,2e-6,2e-6]'
 actor_ppo_micro_batch_size_per_gpu='[4,4,4]'
 
 model_name_tag=$(python -c 'import json, sys; print("_".join(model.rsplit("/", 1)[-1].lower().replace("-", "_") for model in json.loads(sys.argv[1])))' "$model_ids")
@@ -64,8 +67,8 @@ experiment_name="drmas_share${model_sharing}_${model_name_tag}"
 
 run_with_trainer_log drmas "$MODE" python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=$algorithm \
-    data.train_files=$TRAIN_DATA \
-    data.val_files=$VAL_DATA \
+    data.train_files="$TRAIN_DATA" \
+    data.val_files="$VAL_DATA" \
     data.train_batch_size=$train_data_size \
     data.val_batch_size=$val_data_size \
     data.max_prompt_length=4096 \
@@ -83,6 +86,7 @@ run_with_trainer_log drmas "$MODE" python3 -m verl.trainer.main_ppo \
     +agent.agent_specific_parameters.actor.ppo_micro_batch_size_per_gpu=$actor_ppo_micro_batch_size_per_gpu \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
+    actor_rollout_ref.actor.fsdp_config.fsdp_size=nvlink_pairs \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=32 \
