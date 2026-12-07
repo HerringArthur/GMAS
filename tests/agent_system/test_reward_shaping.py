@@ -31,28 +31,44 @@ def row(agent_id, *, reason="", active=True):
     return {"agent_id": agent_id, "return_reason": reason, "active_masks": active}
 
 
+def route(action, **kwargs):
+    return {**row("Router Agent", **kwargs), "selected_role": action, "is_action_valid": True}
+
+
+def output(role, valid=True, **metadata):
+    return {**row(role), "is_action_valid": valid, **metadata}
+
+
 class DecisionCountTests(unittest.TestCase):
-    def test_counts_only_router_rows(self):
-        trajectories = [
-            [row("Router Agent"), row("SEARCH"), row("Router Agent"), row("ANSWER")],
-            [row("Router Agent")],
-        ]
-        np.testing.assert_array_equal(shaping.router_decision_counts(trajectories), [2, 1])
+    def test_verify_report_alone_is_not_new_evidence_for_another_verify(self):
+        rows = [route("VERIFY"), output("VERIFY"), route("VERIFY")]
+        counts = shaping.redundant_router_decision_counts([rows])
+        reward = shaping.shape_episode_rewards([1], counts, [0], decision_cost=0.05)
+        np.testing.assert_allclose(reward, [0.95])
 
-    def test_inactive_rows_are_not_counted(self):
-        trajectories = [[row("Router Agent"), row("Router Agent", active=False)]]
-        np.testing.assert_array_equal(shaping.router_decision_counts(trajectories), [1])
+    def test_verify_followed_by_retrieval_and_answer(self):
+        rows = [route("VERIFY"), output("VERIFY"), output("SEARCH", search_executable=True),
+                route("ANSWER"), output("ANSWER")]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts([rows]), [0])
 
-    def test_agent_id_subclass_is_normalized(self):
-        trajectories = [[row(StrSubclass("Router Agent"))]]
-        np.testing.assert_array_equal(shaping.router_decision_counts(trajectories), [1])
+    def test_repeated_action_without_progress_is_charged_each_time(self):
+        rows = [route("VERIFY"), output("SEARCH", valid=False, search_executable=False),
+                route("VERIFY"), route("VERIFY")]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts([rows]), [2])
 
-    def test_empty_trajectory_counts_zero(self):
-        np.testing.assert_array_equal(shaping.router_decision_counts([[]]), [0])
+    def test_usable_intervening_role_output_breaks_repeat(self):
+        rows = [route("VERIFY"), output("SEARCH", valid=False, search_executable=True),
+                route("VERIFY"), output("ANSWER"), route("VERIFY")]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts([rows]), [0])
 
-    def test_returns_float_array(self):
-        counts = shaping.router_decision_counts([[row("Router Agent")]])
-        self.assertEqual(counts.dtype, np.float32)
+    def test_inactive_rows_do_not_change_previous_action(self):
+        rows = [route("VERIFY"), route("ANSWER", active=False),
+                output("ANSWER", agent_active_mask=False), route("VERIFY")]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts([rows]), [1])
+
+    def test_each_trajectory_starts_fresh(self):
+        trajectories = [[], [route("VERIFY")], [route("VERIFY"), route("ANSWER"), route("VERIFY")]]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts(trajectories), [0, 0, 0])
 
 
 class TruncationTests(unittest.TestCase):
@@ -87,7 +103,7 @@ class ShapingTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(shaped, rewards)
 
-    def test_decision_cost_subtracts_per_router_decision(self):
+    def test_decision_cost_subtracts_per_redundant_decision(self):
         shaped = shaping.shape_episode_rewards(
             [1.0, 1.0],
             decision_counts=[1.0, 8.0],

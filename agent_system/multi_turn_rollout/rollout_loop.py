@@ -26,7 +26,7 @@ from transformers import PreTrainedTokenizer
 from agent_system.multi_turn_rollout.utils import to_list_of_dict, torch_to_numpy, filter_group_data, preprocess_batch
 from agent_system.multi_turn_rollout.reward_shaping import (
     read_shaping_settings,
-    router_decision_counts,
+    redundant_router_decision_counts,
     shape_episode_rewards,
     shaped_reward_for_row,
     truncation_flags,
@@ -138,13 +138,13 @@ class TrajectoryCollector:
         # so SubAgent credit stays a pure answer-quality comparison.
         decision_cost, truncation_penalty, wrong_answer_penalty = read_shaping_settings(self.config)
         # Router and role rows start from the same {0, 1} environment score.
-        # Every extra term -- wrong-answer penalty, per-decision cost,
+        # Every extra term -- wrong-answer penalty, redundant decision cost,
         # truncation penalty -- is applied here explicitly instead of being
         # folded into a Router-only transform of the base reward.
         router_outcomes = episode_rewards
         shaped_rewards = shape_episode_rewards(
             router_outcomes,
-            router_decision_counts(total_batch_list),
+            redundant_router_decision_counts(total_batch_list),
             truncation_flags(total_batch_list),
             decision_cost=decision_cost,
             truncation_penalty=truncation_penalty,

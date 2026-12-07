@@ -32,7 +32,7 @@ Nothing is applied unless a caller passes a nonzero cost, so scenes that never
 set ``return_reason`` (Math, sequential orchestras) keep their exact behaviour.
 """
 
-from typing import Any, List, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
@@ -40,24 +40,32 @@ ROUTER_AGENT = "Router Agent"
 FINISH_REASON = "finish"
 
 
-def router_decision_counts(
+def redundant_router_decision_counts(
     total_batch_list: Sequence[Sequence[dict]],
     router_agent_id: str = ROUTER_AGENT,
 ) -> np.ndarray:
-    """Count active Router decisions in each collected trajectory.
-
-    ``total_batch_list[i]`` holds only the rows that were active for sample
-    ``i``, so the count is the number of decisions that sample actually paid
-    for.
-    """
+    """Count repeated valid routes with no intervening useful role output."""
     counts = np.zeros(len(total_batch_list), dtype=np.float32)
     for index, rows in enumerate(total_batch_list):
-        counts[index] = sum(
-            1
-            for row in rows
-            if bool(row.get("active_masks", True))
-            and str(row.get("agent_id", "")) == router_agent_id
-        )
+        previous_action = None
+        for row in rows:
+            if not row.get("active_masks", True) or not row.get("agent_active_mask", True):
+                continue
+            role = row.get("agent_id")
+            valid = row.get("is_action_valid", False)
+            if role == router_agent_id:
+                action = row.get("selected_role")
+                if valid and action:
+                    if action == previous_action:
+                        counts[index] += 1
+                    previous_action = action
+            elif role == "SEARCH":
+                # This is also the orchestra's criterion for executing the query.
+                if row.get("search_executable", valid):
+                    previous_action = None
+            elif role and valid and not (role == previous_action == "VERIFY"):
+                # A verifier reviewing the same evidence cannot refresh it for itself.
+                previous_action = None
     return counts
 
 
@@ -98,9 +106,8 @@ def shape_episode_rewards(
     ``wrong_answer_penalty`` charges a trajectory whose final answer did not
     score 1, so an incorrect submission is worse than an unanswered one only
     through this explicit term rather than through a transformed base reward.
-    ``decision_cost`` prices every Router decision, which makes a redundant
-    ``verify`` loop cost something and makes an early submission cheaper than
-    one that burns the round budget.  ``truncation_penalty`` applies once to a
+    ``decision_cost`` prices each redundant decision counted by the collector.
+    ``truncation_penalty`` applies once to a
     trajectory that never finishes.  With all three at zero the rewards are
     returned unchanged.
     """

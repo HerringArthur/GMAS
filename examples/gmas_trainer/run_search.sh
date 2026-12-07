@@ -73,7 +73,7 @@ max_loop_num=4 # Router/role collaboration rounds per environment step.
 # recovered by the round budget, and a redundant verify() costs nothing.
 # Set both to 0 to use only the Router outcome reward (+1 for correct, -0.2 otherwise).
 reward_wrong_answer_penalty=0.2 # Once per trajectory whose submitted answer does not score 1.
-reward_decision_cost=0.05 # Per Router decision; the 4-decision budget costs at most 0.2.
+reward_decision_cost=0.05 # Per repeated Router action without new role output.
 reward_truncation_penalty=0.2 # Once per trajectory that never calls finish().
 
 # Per-agent overrides, ordered as Router, SEARCH, VERIFY, ANSWER.

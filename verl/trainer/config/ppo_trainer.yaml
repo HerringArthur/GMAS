@@ -361,7 +361,7 @@ env:
   # environment scored them.
   reward_shaping:
     wrong_answer_penalty: 0.0 # Applied once when the submitted answer does not score 1.
-    decision_cost: 0.0 # Priced per Router decision, so redundant verify loops are not free.
+    decision_cost: 0.0 # Cost of repeating a Router action without new role output.
     truncation_penalty: 0.0 # Applied once when a trajectory ends without an explicit finish().
 
   sokoban:

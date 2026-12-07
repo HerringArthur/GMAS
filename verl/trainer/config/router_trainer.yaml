@@ -18,7 +18,7 @@ env:
   env_name: math
   history_length: 2 # Search environments supply tool history through env_obs.
   reward_shaping:
-    decision_cost: 0.0 # Priced per Router decision; 0 disables termination shaping.
+    decision_cost: 0.0 # Cost of repeating a Router action without new role output.
     truncation_penalty: 0.0 # Applied once when a trajectory ends without an explicit finish().
 
 algorithm:
