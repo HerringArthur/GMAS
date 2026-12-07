@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import random
+import uuid
 from contextlib import contextmanager
 from collections.abc import Mapping
 
@@ -21,7 +23,6 @@ import numpy as np
 from verl import DataProto
 from verl.utils.dataset.rl_dataset import collate_fn
 from transformers import PreTrainedTokenizer
-import uuid
 from agent_system.multi_turn_rollout.utils import to_list_of_dict, torch_to_numpy, filter_group_data, preprocess_batch
 from agent_system.multi_turn_rollout.reward_shaping import (
     read_shaping_settings,
@@ -30,11 +31,12 @@ from agent_system.multi_turn_rollout.reward_shaping import (
     shaped_reward_for_row,
     truncation_flags,
 )
+from agent_system.multi_turn_rollout.prompt_pool import QuestionDifficulty, prompt_rounds
 from agent_system.multi_turn_rollout.sampling_metrics import UnfilteredSamplingMetrics
 from agent_system.environments import EnvironmentManagerBase
 from agent_system.agent import BaseOrchestra
 from agent_system.agent.orchestra.router.router_orchestra import update_text_action
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
 
@@ -99,6 +101,7 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+        self.question_difficulty = QuestionDifficulty()
 
     def gather_rollout_data(
             self,
@@ -184,6 +187,7 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
+            effective_rollout_n: int,
             ) -> DataProto:
         """
         Collects trajectories through parallel agent-environment agent_loop.
@@ -203,7 +207,6 @@ class TrajectoryCollector:
         batch_size = len(gen_batch.batch)
         
         # Initial observations from the environment
-        # Dynamic sampling reuses this batch across rollout attempts.
         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs', None))
 
         if effective_rollout_n > 0: # env grouping
@@ -314,64 +317,42 @@ class TrajectoryCollector:
     
     def dynamic_multi_turn_loop(
             self,
-            gen_batch: DataProto, 
-            actor_rollout_wg, 
+            rounds,
+            actor_rollout_wg,
             envs: EnvironmentManagerBase,
             effective_rollout_n: int,
-            sampling_metrics: Optional[UnfilteredSamplingMetrics] = None,
-            ) -> DataProto:
-        """
-        Conduct dynamic rollouts until a target batch size is met. 
-        Keeps sampling until the desired number of effective trajectories is collected.
-        Adopted from DAPO (https://arxiv.org/abs/2503.14476)
-
-        Args:
-            gen_batch (DataProto): Initial batch for rollout.
-            actor_rollout_wg: Actor model workers for generating responses.
-            envs (EnvironmentManagerBase): Environment manager instance.
-
-        Returns:
-            total_batch_list (List[Dict]): Complete set of rollout steps.
-            total_episode_rewards (np.ndarray): Accumulated rewards.
-            total_episode_lengths (np.ndarray): Lengths per episode.
-            total_success (Dict[str, np.ndarray]): Success metrics.
-            total_traj_uid (np.ndarray): Trajectory IDs.
-        """
+            sampling_metrics: UnfilteredSamplingMetrics,
+            ):
+        """Consume fresh prompt groups until the update is full or the pool ends."""
         total_batch_list = []
         total_episode_rewards = []
         total_episode_lengths = []
         total_success = []
         total_traj_uid = []
         total_tool_callings = []
-        try_count: int = 0
-        max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches
-
-        while len(total_batch_list) < self.config.data.train_batch_size * self.config.env.rollout.n and try_count < max_try_count:
-
-            if len(total_batch_list) > 0:
-                print(f"valid num={len(total_batch_list)} < target num={self.config.data.train_batch_size * self.config.env.rollout.n}. Keep generating... ({try_count}/{max_try_count})")
-            try_count += 1
-
+        target = self.config.data.train_batch_size
+        current = next(rounds)
+        while current is not None:
+            prompts, keys = current
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = self.vanilla_multi_turn_loop(
-                gen_batch=gen_batch,
+                gen_batch=prompts.repeat(repeat_times=effective_rollout_n, interleave=True),
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 effective_rollout_n=effective_rollout_n,
             )
-            # Include all-correct/all-wrong groups and every retry, including
-            # the final attempt where filter_group_data bypasses filtering.
-            if sampling_metrics is not None:
-                sampling_metrics.update(success["success_rate"])
-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(batch_list=batch_list,
-                                                                                                episode_rewards=episode_rewards, 
-                                                                                                episode_lengths=episode_lengths, 
-                                                                                                success=success, 
-                                                                                                traj_uid=traj_uid, 
-                                                                                                tool_callings=tool_callings, 
-                                                                                                config=self.config,
-                                                                                                last_try=(try_count == max_try_count),
-                                                                                                )
-            
+            flags = success["success_rate"]
+            sampling_metrics.update(flags)
+            self.question_difficulty.observe(keys, flags)
+            remaining = target - len(total_batch_list) // effective_rollout_n
+            rewards = episode_rewards.reshape(len(keys), effective_rollout_n)
+            mixed_count = (rewards != rewards[:, :1]).any(axis=1).sum()
+            current = next(rounds, None) if mixed_count < remaining else None
+            # On exhaustion give mixed groups first claim on the remaining
+            # slots, then admit uniform groups from the final round as before.
+            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(
+                batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings,
+                config=self.config, last_try=current is None, max_groups=remaining,
+            )
             total_batch_list += batch_list
             total_episode_rewards.append(episode_rewards)
             total_episode_lengths.append(episode_lengths)
@@ -381,7 +362,10 @@ class TrajectoryCollector:
 
         total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
         total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
-        total_success = {key: np.concatenate([success[key] for success in total_success], axis=0) for key in total_success[0].keys()}
+        # Environment evaluators also emit source-specific arrays. With fresh
+        # questions the available sources can differ between rounds.
+        shared_keys = set.intersection(*(set(success) for success in total_success))
+        total_success = {key: np.concatenate([success[key] for success in total_success]) for key in shared_keys}
         total_traj_uid = np.concatenate(total_traj_uid, axis=0)
         total_tool_callings = np.concatenate(total_tool_callings, axis=0)
 
@@ -393,6 +377,8 @@ class TrajectoryCollector:
             actor_rollout_wg,
             envs: EnvironmentManagerBase,
             is_train: bool = True,
+            reserve_batches=(),
+            sampling_seed=0,
             ) -> DataProto:
         """Collect one complete rollout while keeping used policies resident."""
         with rollout_residency_scope(actor_rollout_wg):
@@ -401,6 +387,8 @@ class TrajectoryCollector:
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
                 is_train=is_train,
+                reserve_batches=reserve_batches,
+                sampling_seed=sampling_seed,
             )
 
     def _multi_turn_loop_impl(
@@ -409,6 +397,8 @@ class TrajectoryCollector:
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
             is_train: bool = True,
+            reserve_batches=(),
+            sampling_seed=0,
             ) -> DataProto:
         """
         Select and run the appropriate rollout loop (dynamic or vanilla).
@@ -422,44 +412,29 @@ class TrajectoryCollector:
         Returns:
             DataProto: Final collected trajectory data with metadata.
         """
-        # Determine the effective rollout_n based on training/validation mode
-        if is_train:
-            effective_rollout_n = self.config.env.rollout.n
-            gen_batch = gen_batch.repeat(repeat_times=effective_rollout_n, interleave=True)
-        else:
-            # For validation, use val_n for pass@k and avg@k computation
-            val_rollout_n = getattr(self.config.env.rollout, 'val_n', None)
-            if val_rollout_n is not None and val_rollout_n > 1:
-                effective_rollout_n = val_rollout_n
-                gen_batch = gen_batch.repeat(repeat_times=effective_rollout_n, interleave=True)
-            else:
-                effective_rollout_n = 1
-
+        effective_rollout_n = self.config.env.rollout.n if is_train else (getattr(self.config.env.rollout, "val_n", 1) or 1)
+        effective_rollout_n = max(1, effective_rollout_n)
         sampling_metrics = UnfilteredSamplingMetrics(effective_rollout_n)
-        if self.config.algorithm.filter_groups.enable and is_train:
-            # Dynamic Sampling (for DAPO and Dynamic GiGPO)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings = \
-                self.dynamic_multi_turn_loop(
-                gen_batch=gen_batch,
-                actor_rollout_wg=actor_rollout_wg,
-                envs=envs,
-                effective_rollout_n=effective_rollout_n,
-                sampling_metrics=sampling_metrics,
-            )
+        if is_train and effective_rollout_n > 1 and self.config.algorithm.filter_groups.enable:
+            size = self.config.data.train_batch_size
+            limit = self.config.algorithm.filter_groups.max_num_gen_batches
+            if limit < 1:
+                raise ValueError("max_num_gen_batches must be positive for dynamic sampling")
+            rounds = prompt_rounds(gen_batch, reserve_batches, self.question_difficulty,
+                                   random.Random(sampling_seed), size, size * limit)
+            rollout = self.dynamic_multi_turn_loop(rounds, actor_rollout_wg, envs, effective_rollout_n, sampling_metrics)
         else:
-            # Vanilla Sampling   
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings = \
-                self.vanilla_multi_turn_loop(
-                gen_batch=gen_batch,
-                actor_rollout_wg=actor_rollout_wg,
-                envs=envs,
-                effective_rollout_n=effective_rollout_n,
+            if effective_rollout_n > 1:
+                gen_batch = gen_batch.repeat(repeat_times=effective_rollout_n, interleave=True)
+            rollout = self.vanilla_multi_turn_loop(
+                gen_batch=gen_batch, actor_rollout_wg=actor_rollout_wg, envs=envs, effective_rollout_n=effective_rollout_n,
             )
-            sampling_metrics.update(total_success["success_rate"])
+            sampling_metrics.update(rollout[3]["success_rate"])
+        total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings = rollout
         assert len(total_batch_list) == len(total_episode_rewards)
         assert len(total_batch_list) == len(total_episode_lengths)
         assert len(total_batch_list) == len(total_traj_uid)
-        assert len(total_batch_list) == len(totoal_tool_callings)
+        assert len(total_batch_list) == len(total_tool_callings)
         
 
         # Create trajectory data
@@ -469,7 +444,7 @@ class TrajectoryCollector:
             episode_lengths=total_episode_lengths,
             success=total_success,
             traj_uid=total_traj_uid,
-            tool_callings=totoal_tool_callings,
+            tool_callings=total_tool_callings,
         )
         gen_batch_output.meta_info["unfiltered_sampling_metrics"] = sampling_metrics.compute()
         
@@ -536,7 +511,6 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
 
         batch_size = len(gen_batch.batch)
 
-        # Dynamic sampling reuses this batch across rollout attempts.
         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs', None))
         self.multiagent_orchestra.reset()
         

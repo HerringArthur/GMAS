@@ -22,6 +22,7 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import random
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -817,6 +818,16 @@ class RayPPOTrainer:
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
+    def _reserve_prompt_batches(self, batch_keys, non_tensor_keys, seed):
+        """Load candidate rows from the training split only as rollout needs them."""
+        size = self.config.data.train_batch_size
+        limit = size * self.config.algorithm.filter_groups.max_num_gen_batches
+        indices = random.Random(seed).sample(range(len(self.train_dataset)), min(limit, len(self.train_dataset)))
+        for offset in range(0, len(indices), size):
+            rows = [self.train_dataset[i] for i in indices[offset:offset + size]]
+            batch = DataProto.from_single_dict(self.train_dataloader.collate_fn(rows))
+            yield batch.select(batch_keys=batch_keys, non_tensor_batch_keys=non_tensor_keys)
+
     def _dump_generations(self, inputs, outputs, scores, reward_extra_infos_dict, dump_path):
         """Dump rollout/validation samples as JSONL."""
         os.makedirs(dump_path, exist_ok=True)
@@ -1178,6 +1189,10 @@ class RayPPOTrainer:
         dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
         dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
+        difficulty = getattr(self.traj_collector, "question_difficulty", None)
+        if difficulty is not None:
+            torch.save({"streaks": difficulty.streaks, "cooldown": difficulty.cooldown},
+                       os.path.join(local_global_step_folder, "question_difficulty.pt"))
 
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
@@ -1235,6 +1250,13 @@ class RayPPOTrainer:
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
+
+        difficulty_path = os.path.join(global_step_folder, "question_difficulty.pt")
+        difficulty = getattr(self.traj_collector, "question_difficulty", None)
+        if difficulty is not None and os.path.exists(difficulty_path):
+            state = torch.load(difficulty_path, weights_only=False)
+            difficulty.streaks = state["streaks"]
+            difficulty.cooldown = state["cooldown"]
 
     def _balance_batch(self, batch: DataProto, wg_id, metrics, logging_prefix="global_seqlen"):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
@@ -1327,6 +1349,14 @@ class RayPPOTrainer:
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
 
+                sampling_args = {}
+                if self.config.env.rollout.n > 1 and self.config.algorithm.filter_groups.enable:
+                    seed = f"{self.config.data.get('seed', 1)}:{self.global_steps}"
+                    sampling_args = dict(
+                        sampling_seed=seed,
+                        reserve_batches=self._reserve_prompt_batches(batch_keys_to_pop, non_tensor_batch_keys_to_pop, seed),
+                    )
+
                 is_last_step = self.global_steps >= self.total_training_steps
 
                 with _timer("step", timing_raw):
@@ -1345,6 +1375,7 @@ class RayPPOTrainer:
                                                                 actor_rollout_wg=self.actor_rollout_wg,
                                                                 envs=self.envs,
                                                                 is_train=True,
+                                                                **sampling_args,
                                                                 )
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with _timer("gen_max", timing_raw):
@@ -1381,7 +1412,7 @@ class RayPPOTrainer:
                     if benchmark is not None:
                         with _timer("dump_rollout_samples", timing_raw):
                             metrics.update(benchmark.record_rollouts(
-                                batch, self.tokenizers, self.global_steps, input_questions
+                                batch, self.tokenizers, self.global_steps, metrics.get("episode/unfiltered/groups", input_questions)
                             ))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:

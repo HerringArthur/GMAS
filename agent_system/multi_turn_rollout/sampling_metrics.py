@@ -7,8 +7,8 @@ class UnfilteredSamplingMetrics:
     """Accumulate every sampling round without retaining trajectories.
 
     Collector inputs are interleaved: each consecutive k trajectories belong
-    to one question. A retry is a new k-sample group, even for the same question;
-    merging retries would silently change pass@k into pass@(k * retries).
+    to one question. Count generated groups even if none of their trajectories
+    are retained for training.
     Success flags come from the environment evaluator, not shaped rewards.
     """
 
@@ -40,7 +40,9 @@ class UnfilteredSamplingMetrics:
             f"{prefix}/trajectories": self.groups * self.k,
             f"{prefix}/sampling_rounds": self.sampling_rounds,
         }
+        metrics[f"{prefix}/all_wrong_groups"] = self.groups - self.passed_groups
         if self.groups:
+            metrics[f"{prefix}/all_wrong_fraction"] = (self.groups - self.passed_groups) / self.groups
             metrics[f"{prefix}/avg@{self.k}"] = self.successes / (self.groups * self.k)
             metrics[f"{prefix}/pass@{self.k}"] = self.passed_groups / self.groups
         return metrics

@@ -132,8 +132,8 @@ def build_router_subagent_group_index(
     row indices; a later credit stage can assign one reward/credit to the unit
     and broadcast that value back to every stored row.
 
-    Role rows are grouped by ``(uid, agent_id)``. Each real call contributes
-    one reward with equal weight, including repeated calls within a trajectory.
+    Role rows are grouped by ``(uid, agent_id)``. Each real call retains its
+    own adjusted reward, including repeated calls within a trajectory.
     Only padding copies with the same ``(traj_uid, rollout_row_id)`` share a
     statistical unit and receive the same role credit.
 
@@ -321,46 +321,56 @@ def compute_subagent_credit(
     group_index: Dict[str, Any],
     singleton_fallback: bool = False,
 ) -> Dict[str, Any]:
-    """Compute task-and-role-relative credit with equal weight per real call.
+    """Compare each call to other trajectories of the same question and role.
 
-    The group mean is computed across distinct responses in each ``(uid, role)``
-    group. Padding copies count once. Each response receives its own reward
-    minus that mean; this function does not broadcast credit to tokens.
-
-    With ``singleton_fallback``, a role that only one response in a question
-    called cannot be compared against its own group: the group mean is that
-    response, so its credit would be exactly zero and the call would never
-    learn. Those groups instead use the question-level mean and std over
-    distinct trajectories, which is the baseline standard GRPO would give that
-    response. The std is carried out so normalization can use it.
+    A peer trajectory votes once with the mean adjusted reward of its real
+    calls. With no same-role peers, singleton_fallback uses the raw outcomes
+    of other trajectories of the question, including Router-only trajectories.
+    A call with no available reference receives zero relative credit.
     """
     unit_rewards = group_index["subagent_unit_rewards"]
-    question_stats = (
-        _question_reward_stats(group_index, unit_rewards) if singleton_fallback else {}
-    )
-    unit_credits: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
-    group_baselines: Dict[Tuple[Any, ...], Any] = {}
-    std_overrides: Dict[Tuple[Any, ...], float] = {}
-    row_credits: Dict[int, Any] = {}
+    unit_credits = {}
+    row_credits = {}
+    baselines = {}
+    reference_stds = {}
 
     for group_key, response_units in group_index["subagent_groups"].items():
-        rewards = [unit_rewards[(group_key, response_key)] for response_key in response_units]
-        if singleton_fallback and len(response_units) == 1:
-            baseline, std = question_stats[group_key[0]]
-            std_overrides[group_key] = std
-        else:
-            baseline = sum(rewards) / len(rewards)
-        group_baselines[group_key] = baseline
-        for response_key, row_indices in response_units.items():
-            credit = unit_rewards[(group_key, response_key)] - baseline
-            unit_credits[(group_key, response_key)] = credit
-            for row_index in row_indices:
-                row_credits[row_index] = credit
+        calls_by_traj = defaultdict(list)
+        for response_key in response_units:
+            calls_by_traj[response_key[0]].append(response_key)
+
+        votes = {}
+        for traj, calls in calls_by_traj.items():
+            scores = [unit_rewards[(group_key, call)] for call in calls]
+            # Center before summing so a constant reward stays identical even
+            # when trajectories contain different numbers of calls.
+            votes[traj] = scores[0] + math.fsum(s - scores[0] for s in scores) / len(scores)
+
+        for traj, calls in calls_by_traj.items():
+            peer_votes = votes
+            if len(votes) == 1 and singleton_fallback:
+                if group_key[0] not in group_index["raw_rewards_by_question"]:
+                    raise ValueError("Subagent question fallback requires raw trajectory outcomes (episode_rewards_raw).")
+                peer_votes = group_index["raw_rewards_by_question"][group_key[0]]
+            peers = [value for other, value in peer_votes.items() if other != traj]
+            baseline = None
+            std = 0.0
+            if peers:
+                baseline = peers[0] + math.fsum(p - peers[0] for p in peers) / len(peers)
+                std = math.sqrt(math.fsum((p - baseline) ** 2 for p in peers) / len(peers))
+            baselines[(group_key, traj)] = baseline
+            reference_stds[(group_key, traj)] = std
+            for call in calls:
+                key = (group_key, call)
+                credit = unit_rewards[key] - baseline if baseline is not None else 0.0
+                unit_credits[key] = credit
+                for row_index in response_units[call]:
+                    row_credits[row_index] = credit
 
     return {
         "subagent_unit_credits": unit_credits,
-        "subagent_group_baselines": group_baselines,
-        "subagent_std_overrides": std_overrides,
+        "subagent_trajectory_baselines": baselines,
+        "subagent_reference_stds": reference_stds,
         "subagent_row_credits": row_credits,
     }
 
@@ -451,32 +461,20 @@ def normalize_router_subagent_credit(
 ) -> Dict[str, Any]:
     """Normalize SubAgent and Router credit within their own statistical groups.
 
-    Role standard deviations use equally weighted real-call credits within each
-    ``(uid, role)`` group. Router standard deviations use the equally weighted
-    decision credits within each ``(uid, parent_prefix_key)`` group, matching
-    the response-level credit. No response row duplication is used when
-    calculating either scale.
+    Each role call uses the population standard deviation of its baseline's
+    peers. With a single or constant reference, keep the unscaled credit.
+    Router decisions use their existing prefix-group standard deviation.
     """
     subagent_unit_credits = credit_result["subagent_unit_credits"]
     router_unit_credits = credit_result["router_unit_credits"]
 
     subagent_unit_advantages: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
-    subagent_group_stds: Dict[Tuple[Any, ...], Any] = {}
     subagent_row_advantages: Dict[int, Any] = {}
-    # Singleton groups fall back to the question-level std, since a group with
-    # one member has no within-group spread to normalize against.
-    std_overrides = credit_result.get("subagent_std_overrides", {})
     for group_key, response_units in group_index["subagent_groups"].items():
-        if group_key in std_overrides:
-            std = std_overrides[group_key]
-        else:
-            credits = [subagent_unit_credits[(group_key, response_key)] for response_key in response_units]
-            variance = sum(credit * credit for credit in credits) / len(credits)
-            std = math.sqrt(variance)
-        subagent_group_stds[group_key] = std
-        scale = std + epsilon if norm_adv_by_std_in_grpo else 1.0
         for response_key, row_indices in response_units.items():
             unit_key = (group_key, response_key)
+            std = credit_result["subagent_reference_stds"][(group_key, response_key[0])]
+            scale = std + epsilon if norm_adv_by_std_in_grpo and std > 0 else 1.0
             advantage = subagent_unit_credits[unit_key] / scale
             subagent_unit_advantages[unit_key] = advantage
             for row_index in row_indices:
@@ -506,7 +504,6 @@ def normalize_router_subagent_credit(
 
     return {
         "subagent_unit_advantages": subagent_unit_advantages,
-        "subagent_group_stds": subagent_group_stds,
         "subagent_row_advantages": subagent_row_advantages,
         "router_unit_advantages": router_unit_advantages,
         "router_group_stds": router_group_stds,
@@ -562,6 +559,16 @@ def build_router_subagent_group_index_from_batch(
         rollout_row_ids=non_tensor_batch["rollout_row_id"],
         router_agent_id=router_agent_id,
     )
+    # Fallback includes trajectories with only Router calls. Their adjusted
+    # training scores contain shaping, so read raw outcomes from metadata.
+    raw_by_question = defaultdict(dict)
+    # Batches collected before Router shaping used episode_rewards for the
+    # raw trajectory outcome on every row, including Router rows.
+    raw_rewards = non_tensor_batch.get("episode_rewards_raw", non_tensor_batch.get("episode_rewards"))
+    if raw_rewards is not None:
+        for uid, traj, raw in zip(non_tensor_batch["uid"], non_tensor_batch["traj_uid"], raw_rewards):
+            raw_by_question[_normalize_group_scalar(uid)][_normalize_group_scalar(traj)] = float(raw)
+    group_index["raw_rewards_by_question"] = dict(raw_by_question)
     # Format penalties are already in token_level_scores. token_level_rewards
     # can also contain KL, which this credit mode adds separately in the trainer.
     row_rewards = data.batch["token_level_scores"].sum(dim=-1).detach().cpu().tolist()

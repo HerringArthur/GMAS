@@ -455,40 +455,24 @@ def filter_group_data(batch_list : List[Dict],
                         tool_callings: np.ndarray,
                         config,
                         last_try: bool = False,
+                        max_groups: int = None,
                         ):
     """
     Dynamic Sampling:
     Over-sample and filter out episode group in which all episodes have the same rewards.
     Adopted from DAPO (https://arxiv.org/abs/2503.14476)
     """
-    if last_try:
-        return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
-    
-    batch_size = config.data.train_batch_size
     group_n = config.env.rollout.n
-    if group_n <= 1:
-        # A single-sample group has no reward variance by construction, so
-        # filtering would drop every sample. Leave the batch untouched.
-        print("Warning: group_n <= 1, dynamic sampling skipped")
-        return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
+    rewards = np.asarray(episode_rewards).reshape(-1, group_n)
+    group_indices = np.arange(len(batch_list)).reshape(-1, group_n)
+    for group in group_indices:
+        assert all(batch_list[i][0]['uid'] == batch_list[group[0]][0]['uid'] for i in group)
 
-    # Handle each group
-    keep_indices = np.array([], dtype=np.int64)
-    for i in range(batch_size):
-        # Get the indices of the current group
-        group_indices = np.arange(i * group_n, (i + 1) * group_n)
-        group_rewards = episode_rewards[group_indices]
-
-        # check if all group_traj_uid are the same
-        for index in group_indices:
-            assert batch_list[index][0]['uid'] == batch_list[group_indices[0]][0]['uid']
-
-        # Check if all rewards in the group are the same
-        if not np.all(group_rewards == group_rewards[0]):
-            # If so, keep the entire group, otherwise, remove it
-            keep_indices = np.concatenate((keep_indices, group_indices))
-    
-    # Filter the batch_list, episode_rewards, episode_lengths, success, and tool_callings based on the keep_indices
+    mixed = (rewards != rewards[:, :1]).any(axis=1)
+    ordered = np.flatnonzero(mixed)
+    if last_try or group_n == 1:
+        ordered = np.concatenate((ordered, np.flatnonzero(~mixed)))
+    keep_indices = group_indices[ordered[:max_groups]].ravel()
     success = {
         key: value[keep_indices]
         for key, value in success.items()

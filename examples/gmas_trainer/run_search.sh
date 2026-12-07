@@ -53,7 +53,7 @@ credit_singleton_fallback=True
 norm_adv_by_std_in_grpo=True
 # Match the DrMAS default; when enabled, KL is a separate token-level penalty.
 use_kl_in_reward=False
-# DAPO dynamic sampling: resample groups whose rollouts all share one reward.
+# Fill filtered groups with fresh training questions.
 filter_groups_enable=True
 filter_groups_max_num_gen_batches=10
 

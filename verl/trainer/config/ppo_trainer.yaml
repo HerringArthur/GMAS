@@ -290,6 +290,7 @@ algorithm:
     # zero advantage under GRPO yet still occupy the token-mean denominator.
     # Only applies to training rollouts when env.rollout.n > 1.
     enable: True
+    # Each update considers up to train_batch_size * max_num_gen_batches distinct questions.
     max_num_gen_batches: 10
 
 trainer:
