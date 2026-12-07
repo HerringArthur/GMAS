@@ -52,7 +52,7 @@ ROW_IDS = count()
 
 
 def row(role, trajectory, reward, *, uid="Q1", prefix=(), selected="", step=1, valid=True):
-    return dict(agent_id=role, uid=uid, traj_uid=trajectory, episode_rewards=reward,
+    return dict(agent_id=role, uid=uid, traj_uid=trajectory, episode_rewards=reward, episode_rewards_raw=reward,
                 parent_prefix_key=prefix, selected_role=selected, env_step=step, is_action_valid=valid,
                 rollout_row_id=next(ROW_IDS))
 
@@ -76,99 +76,73 @@ def statistics(rows, normalize=False, rewards=None, singleton_fallback=False):
 
 
 class RoleCreditTests(unittest.TestCase):
-    def test_role_statistics_weight_each_real_call_equally_and_ignore_padding(self):
-        rows = [
-            row("SOLVE", "T1", 1),
-            row("SOLVE", "T1", 1, prefix=("SOLVE", "VERIFY"), step=2, valid=False),
-            row("SOLVE", "T2", 0),
-            row("VERIFY", "T1", 1, prefix=("SOLVE",)),
-            row("SOLVE", "T3", 1, uid="Q2"),
-            row("SOLVE", "T4", 1, uid="Q2"),
-        ]
-        groups, credits, normalized = statistics(
-            rows + [rows[0], rows[1]], normalize=True, rewards=[1.0, 0.9, 0.0, 1.0, 1.0, 1.0, 1.0, 0.9],
-        )
-        key = ("Q1", "SOLVE")
-        self.assertEqual(groups["subagent_groups"][key], {
-            ("T1", rows[0]["rollout_row_id"]): [0, 6],
-            ("T1", rows[1]["rollout_row_id"]): [1, 7],
-            ("T2", rows[2]["rollout_row_id"]): [2],
-        })
-        rewards = np.array([1.0, 0.9, 0.0])
-        expected = rewards - rewards.mean()
-        self.assertAlmostEqual(credits["subagent_group_baselines"][key], 1.9 / 3)
-        self.assertAlmostEqual(normalized["subagent_group_stds"][key], rewards.std(ddof=0))
-        np.testing.assert_allclose([credits["subagent_row_credits"][i] for i in range(3)], expected)
-        np.testing.assert_allclose([normalized["subagent_row_advantages"][i] for i in range(3)],
-                                   expected / (rewards.std(ddof=0) + 1e-6))
-        self.assertGreater(normalized["subagent_row_advantages"][0], normalized["subagent_row_advantages"][1])
-        self.assertGreater(normalized["subagent_row_advantages"][1], 0)
-        for original, copy in [(0, 6), (1, 7)]:
-            self.assertEqual(normalized["subagent_row_advantages"][original],
-                             normalized["subagent_row_advantages"][copy])
-        for i in [3, 4, 5]:
-            self.assertEqual(normalized["subagent_row_advantages"][i], 0)
+    def test_each_peer_votes_once_repeated_calls_keep_their_scores(self):
+        a = row("SEARCH", "A", 1)
+        b = row("SEARCH", "B", 0)
+        c = row("SEARCH", "C", 1)
+        # B has three real calls and a padding copy. C has one real call.
+        repeated_b = [row("SEARCH", "B", 0) for _ in range(2)]
+        for peers in ([b, c], [b, *repeated_b, b, c]):
+            rows = [a, row("SEARCH", "A", 1, valid=False), a, *peers]
+            _, credit, normalized = statistics(
+                rows, rewards=[1, 0.9, 1] + [r["episode_rewards"] for r in peers], normalize=True,
+            )
+            group = ("Q1", "SEARCH")
+            self.assertEqual(credit["subagent_trajectory_baselines"][(group, "A")], 0.5)
+            self.assertAlmostEqual(credit["subagent_trajectory_baselines"][(group, "B")], 0.975)
+            np.testing.assert_allclose([credit["subagent_row_credits"][i] for i in range(3)],
+                                       [0.5, 0.4, 0.5])
+            np.testing.assert_allclose([normalized["subagent_row_advantages"][i] for i in range(3)],
+                                       np.array([0.5, 0.4, 0.5]) / (0.5 + 1e-6))
 
-    def test_distinct_calls_in_one_trajectory_can_have_different_advantages(self):
-        rows = [row("SEARCH", "T1", 1), row("SEARCH", "T1", 1, valid=False)]
-        _, credits, normalized = statistics(rows, normalize=True, rewards=[1.0, 0.9])
-        self.assertAlmostEqual(credits["subagent_group_baselines"][("Q1", "SEARCH")], 0.95)
-        np.testing.assert_allclose(list(normalized["subagent_row_advantages"].values()),
-                                   np.array([0.05, -0.05]) / (0.05 + 1e-6))
+    def test_no_peer_gives_zero_including_when_fallback_is_disabled(self):
+        rows = [row("SEARCH", "T1", 1), row("SEARCH", "T1", 1, valid=False),
+                row("ANSWER", "T2", 0, uid="Q2")]
+        for fallback in (False, True):
+            _, credits, normalized = statistics(rows, normalize=True, rewards=[1.0, 0.9, 0.0],
+                                                 singleton_fallback=fallback)
+            self.assertEqual(credits["subagent_row_credits"], {0: 0, 1: 0, 2: 0})
+            self.assertEqual(normalized["subagent_row_advantages"], {0: 0, 1: 0, 2: 0})
+        rows.append(row("ANSWER", "T2", 0))
+        _, credits, _ = statistics(rows, singleton_fallback=False)
+        self.assertEqual(credits["subagent_row_credits"][0], 0)
 
-    def test_all_invalid_role_calls_still_participate(self):
-        rows = [row("SEARCH", "T1", 1, valid=False), row("SEARCH", "T2", 0, valid=False)]
-        _, credits, normalized = statistics(rows, normalize=True, rewards=[0.9, -0.1])
-        self.assertAlmostEqual(credits["subagent_group_baselines"][("Q1", "SEARCH")], 0.4)
-        np.testing.assert_allclose(list(normalized["subagent_row_advantages"].values()),
-                                   np.array([0.5, -0.5]) / (0.5 + 1e-6))
+    def test_one_or_constant_peers_leave_credit_unscaled(self):
+        for others in (["T2"], ["T2", "T3", "T4"]):
+            rows = [row("SEARCH", "T1", 1, valid=False)]
+            rows.extend(row("SEARCH", tid, 0, valid=False) for tid in others)
+            _, credits, normalized = statistics(rows, normalize=True, rewards=[0.9] + [-0.1] * len(others))
+            key = (("Q1", "SEARCH"), "T1")
+            self.assertEqual(credits["subagent_reference_stds"][key], 0)
+            self.assertEqual(credits["subagent_trajectory_baselines"][key], -0.1)
+            self.assertEqual(normalized["subagent_row_advantages"][0], 1)
 
-    def test_singleton_role_group_falls_back_to_question_baseline(self):
-        rows = [
-            row("ANSWER", "T1", 1),
-            row("ANSWER", "T2", 0),
-            row("ANSWER", "T3", 0),
-            row("ANSWER", "T4", 1),
-            row("ANSWER", "T5", 0),
-            row("VERIFY", "T3", 0),
-        ]
-        groups, credits, normalized = statistics(
-            rows,
-            normalize=True,
-            rewards=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            singleton_fallback=True,
-        )
-        key = ("Q1", "VERIFY")
-        self.assertEqual(len(groups["subagent_groups"][key]), 1)
-
-        trajectory_rewards = [1.0, 0.0, 0.0, 1.0, 0.0]
-        baseline = sum(trajectory_rewards) / len(trajectory_rewards)
-        std = math.sqrt(sum((value - baseline) ** 2 for value in trajectory_rewards) / len(trajectory_rewards))
-
-        self.assertAlmostEqual(credits["subagent_group_baselines"][key], baseline)
-        self.assertAlmostEqual(credits["subagent_std_overrides"][key], std)
-        self.assertAlmostEqual(
-            normalized["subagent_row_advantages"][5],
-            (0.0 - baseline) / (std + 1e-6),
-        )
-
-    def test_singleton_fallback_disabled_keeps_zero_credit(self):
-        rows = [
-            row("ANSWER", "T1", 1),
-            row("ANSWER", "T2", 0),
-            row("ANSWER", "T3", 0),
-            row("ANSWER", "T4", 1),
-            row("ANSWER", "T5", 0),
-            row("VERIFY", "T3", 0),
-        ]
+    def test_repeated_role_with_no_other_role_trajectory_uses_raw_question_outcomes(self):
+        rows = [row("VERIFY", "T0", 1), row("VERIFY", "T0", 1, valid=False)]
+        # Three passing and four failing peers, some with only shaped Router
+        # scores. Each raw trajectory outcome must participate exactly once.
+        rows.extend(row("Router Agent", f"T{i}", int(i <= 3)) for i in range(1, 8))
+        rows.append(row("ANSWER", "T1", 1, valid=False))
+        rows.extend((rows[2], row("Router Agent", "T0", 0, uid="Q2")))
         _, credits, normalized = statistics(
-            rows,
-            normalize=True,
-            rewards=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            singleton_fallback=False,
+            rows, normalize=True, singleton_fallback=True,
+            rewards=[1, 0.9] + [r["episode_rewards_raw"] - 0.3 for r in rows[2:]],
         )
-        self.assertEqual(credits["subagent_group_baselines"][("Q1", "VERIFY")], 0.0)
-        self.assertEqual(normalized["subagent_row_advantages"][5], 0.0)
+        ref_std = math.sqrt((3 / 7) * (4 / 7))
+        key = (("Q1", "VERIFY"), "T0")
+        self.assertAlmostEqual(credits["subagent_trajectory_baselines"][key], 3 / 7)
+        self.assertAlmostEqual(credits["subagent_reference_stds"][key], ref_std)
+        np.testing.assert_allclose([credits["subagent_row_credits"][i] for i in (0, 1)],
+                                   [4 / 7, 4 / 7 - 0.1])
+        np.testing.assert_allclose([normalized["subagent_row_advantages"][i] for i in (0, 1)],
+                                   np.array([4 / 7, 4 / 7 - 0.1]) / (ref_std + 1e-6))
+
+    def test_old_unshaped_batch_includes_router_only_peer_in_fallback(self):
+        rows = [row("SOLVE", "T1", 1), row("Router Agent", "T2", 0)]
+        for item in rows:
+            del item["episode_rewards_raw"]
+        _, _, normalized = statistics(rows, normalize=True, singleton_fallback=True)
+        self.assertEqual(normalized["subagent_row_advantages"][0], 1.0)
 
     def test_router_credit_uses_each_trajectory_reward_and_ignores_padding_copies(self):
         rows = [
@@ -288,7 +262,7 @@ class RoleCreditTests(unittest.TestCase):
                     batch = training_support.FormatRewardTests().make_batch()
                     batch.non_tensor_batch.update(metadata([
                         row(role, "T1", 1, selected="SEARCH"),
-                        row(role, "T1", 1, valid=False),
+                        row(role, "T2" if role == "SEARCH" else "T1", 1, valid=False),
                     ]))
                     batch.non_tensor_batch["is_action_valid"] = np.array([True, False])
                     ns["apply_invalid_action_penalty"](batch, invalid_action_penalty_coef=0.1)
@@ -296,7 +270,9 @@ class RoleCreditTests(unittest.TestCase):
                     compute_advantage(batch, adv_estimator="grpo", credit_mode="router_subagent",
                                       norm_adv_by_std_in_grpo=normalize)
                     credits = np.array([0.05, -0.05])
-                    if normalize:
+                    if role == "SEARCH":
+                        credits = np.array([0.1, -0.1])
+                    elif normalize:
                         credits /= 0.05 + 1e-6
                     expected = credits[:, None] * np.array([[1, 1], [1, 0]])
                     np.testing.assert_allclose(batch.batch["advantages"], expected, rtol=1e-6)
@@ -341,7 +317,7 @@ class RoleCreditTests(unittest.TestCase):
         rows = []
         for trajectory, reward in zip(trajectories, rewards):
             for item in trajectory:
-                rows.append({**item, "episode_rewards": reward, "row_id": len(rows),
+                rows.append({**item, "episode_rewards": reward, "episode_rewards_raw": reward, "row_id": len(rows),
                              "rollout_row_id": len(rows)})
         self.assertEqual(rows[4]["parent_prefix_key"], ("SOLVE", "VERIFY"))
         self.assertEqual(orchestra.role_paths, [("SOLVE", "VERIFY", "SOLVE"), ("SOLVE",)])
@@ -379,7 +355,7 @@ class RoleCreditTests(unittest.TestCase):
         # Rows 0 and 7 are the two rollouts' root Router decisions. Both chose
         # SOLVE, so action-level credit used to leave them at 0; response-level
         # credit compares their outcomes (1.0 vs 0.0) against the group mean.
-        expected = np.array([0.5, 1 / 3, 0.5, 0, 0, 1 / 3, 0, -0.5, -2 / 3, -0.5])
+        expected = np.array([0.5, 1, 0.5, 0, 0, 1, 0, -0.5, -1, -0.5])
         np.testing.assert_allclose(padded.batch["advantages"][:, 0], expected[padded.non_tensor_batch["row_id"].astype(int)])
         np.testing.assert_array_equal(padded.batch["advantages"][:, 2], 0)
         updates = utils["split_batch_by_wg_ids"](padded, worker_groups)
