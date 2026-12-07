@@ -14,21 +14,16 @@ def router_credit_diagnostics(group_index, credit, token_credit, calculation_mas
     token_counts = valid.sum(-1).tolist()
     zero_counts = ((token_credit == 0) & valid).sum(-1).tolist()
     for bucket, decisions in group_index["router_groups"].items():
-        uid, prefix = bucket
-        depth = len(prefix) + 1
-        counts = by_depth[depth]
-        used_fallback = bucket in credit["router_std_overrides"]
-        counts["decisions"] += len(decisions)
-        if used_fallback:
-            counts["singleton_fallback_decisions"] += len(decisions)
-        for unit in decisions.values():
+        uid, env_step, last_role = bucket
+        for decision, unit in decisions.items():
+            counts = by_depth[unit["depth"]]
+            counts["decisions"] += 1
+            counts["supported_decisions"] += credit["router_peer_counts"][bucket, decision] > 0
             row = unit["row_indices"][0]
             counts["tokens"] += token_counts[row]
             counts["zero_credit_tokens"] += zero_counts[row]
         for action, stats in credit["router_action_statistics"][bucket].items():
-            actions.append(dict(uid=uid, parent_prefix_key=prefix, depth=depth, action=action,
-                                count=stats["count"], mean_reward=stats["mean_reward"],
-                                singleton_fallback=used_fallback))
+            actions.append(dict(uid=uid, env_step=env_step, last_role=last_role, action=action, **stats))
 
     total = Counter()
     for counts in by_depth.values():
@@ -37,10 +32,10 @@ def router_credit_diagnostics(group_index, credit, token_credit, calculation_mas
     scopes = {"router_credit": total}
     scopes.update({f"router_credit/depth_{depth}": counts for depth, counts in by_depth.items()})
     for scope, counts in scopes.items():
-        for key in ("decisions", "singleton_fallback_decisions", "tokens", "zero_credit_tokens"):
+        for key in ("decisions", "supported_decisions", "tokens", "zero_credit_tokens"):
             metrics[f"{scope}/{key}"] = counts[key]
         if counts["decisions"]:
-            metrics[f"{scope}/singleton_fallback_fraction"] = counts["singleton_fallback_decisions"] / counts["decisions"]
+            metrics[f"{scope}/supported_fraction"] = counts["supported_decisions"] / counts["decisions"]
         if counts["tokens"]:
             metrics[f"{scope}/zero_credit_token_fraction"] = counts["zero_credit_tokens"] / counts["tokens"]
     return metrics, actions

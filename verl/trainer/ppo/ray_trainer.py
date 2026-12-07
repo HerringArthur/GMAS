@@ -406,9 +406,8 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             response_length = grpo_calculation_mask.size(1)  # Get length from the initial response mask
             grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]  # This mask is the one intended for GRPO
         if credit_mode == "router_subagent":
-            # Credit uses each real call's token_level_scores, including format
-            # penalties, before normalization. KL remains a separate token-level
-            # adjustment below and must not be included in the credit input.
+            # Role calls use format-adjusted scores. Router choices compare shaped
+            # trajectory outcomes. KL is applied separately to both below.
             group_index = core_algos.build_router_subagent_group_index_from_batch(data)
             credit_result = core_algos.compute_router_subagent_credit(
                 group_index,

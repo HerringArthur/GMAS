@@ -96,7 +96,8 @@ def compute_role_data_metrics(batch: DataProto) -> Dict[str, Any]:
         metrics[f"{prefix}/effective_tokens"] = mask.sum().item()
         metrics[f"{prefix}/response_length/mean"] = mask.sum(-1).float().mean().item()
         if "is_action_valid" in role_batch.non_tensor_batch:
-            metrics[f"{prefix}/valid_action_ratio"] = float(role_batch.non_tensor_batch["is_action_valid"].mean())
+            valid_actions = role_batch.non_tensor_batch["is_action_valid"].astype(np.float32)
+            metrics[f"{prefix}/valid_action_ratio"] = float(valid_actions.mean())
         for name, values in (
             ("score", role_batch.batch["token_level_scores"].sum(-1)),
             ("rewards", role_batch.batch["token_level_rewards"].sum(-1)),

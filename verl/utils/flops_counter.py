@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+
 import torch
 from transformers import PretrainedConfig
 from verl.utils.device import is_cuda_available, get_torch_device
@@ -43,7 +45,7 @@ def get_device_flops(unit="T"):
         flops = 181.05e12
     elif "L20" in device_name:
         flops = 119.5e12
-    elif "H20" in device_name:
+    elif re.search(r"\bH20\b", device_name):
         flops = 148e12
     elif "910B" in device_name:
         flops = 354e12

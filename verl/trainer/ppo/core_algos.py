@@ -137,7 +137,7 @@ def build_router_subagent_group_index(
     Only padding copies with the same ``(traj_uid, rollout_row_id)`` share a
     statistical unit and receive the same role credit.
 
-    Router rows are grouped by ``(uid, parent_prefix_key)`` and deduplicated by
+    Router rows are grouped by ``(uid, env_step, last_role)`` and deduplicated by
     ``(traj_uid, env_step, rollout_row_id)`` within that group. The row ID is
     assigned before training padding, so real retries count separately even
     within one environment step, while padding copies count once. Invalid
@@ -152,8 +152,7 @@ def build_router_subagent_group_index(
             Values on role rows do not affect their credit grouping.
         selected_roles: Parsed Router choice, including ``FINISH``. Values on
             role rows are ignored.
-        env_steps: Existing environment-step metadata, used only to identify
-            Router decisions within a comparison group.
+        env_steps: Environment step before the Router choice.
         is_action_valid: Validity flag for each response row. Invalid Router
             outputs use the internal ``__INVALID__`` action for statistics.
         rollout_row_ids: IDs assigned to actual responses before padding.
@@ -166,7 +165,7 @@ def build_router_subagent_group_index(
         ``subagent_groups``:
             ``{(uid, role): {(traj_uid, rollout_row_id): [row_indices]}}``.
         ``router_groups``:
-            ``{(uid, parent_prefix_key): {(traj_uid, env_step, rollout_row_id): {row_indices,
+            ``{(uid, env_step, last_role): {(traj_uid, env_step, rollout_row_id): {row_indices,
             selected_action}}}``.
         ``row_to_subagent_unit`` and ``row_to_router_unit``:
             Reverse mappings used to broadcast a later credit to every original
@@ -189,7 +188,7 @@ def build_router_subagent_group_index(
         raise ValueError(f"Router/SubAgent metadata arrays must have equal lengths, got {lengths}.")
 
     subagent_groups: Dict[Tuple[Any, Any], Dict[Tuple[Any, Any], List[int]]] = {}
-    router_groups: Dict[Tuple[Any, Tuple[Any, ...]], Dict[Tuple[Any, ...], Dict[str, Any]]] = {}
+    router_groups: Dict[Tuple[Any, Any, Any], Dict[Tuple[Any, ...], Dict[str, Any]]] = {}
     row_to_subagent_unit: Dict[int, Tuple[Tuple[Any, ...], Tuple[Any, Any]]] = {}
     row_to_router_unit: Dict[int, Tuple[Any, ...]] = {}
     invalid_router_rows: List[int] = []
@@ -222,7 +221,8 @@ def build_router_subagent_group_index(
             invalid_router_rows.append(row_index)
 
         normalized_parent_prefix = _normalize_prefix_key(parent_prefix_key, "parent_prefix_key")
-        router_group_key = (normalized_uid, normalized_parent_prefix)
+        last_role = normalized_parent_prefix[-1] if normalized_parent_prefix else "START"
+        router_group_key = (normalized_uid, _normalize_group_scalar(env_step), last_role)
         router_group = router_groups.setdefault(router_group_key, {})
         decision_key = (
             normalized_traj_uid, _normalize_group_scalar(env_step), normalized_row_id,
@@ -233,6 +233,7 @@ def build_router_subagent_group_index(
             unit = {
                 "row_indices": [],
                 "selected_action": normalized_action,
+                "depth": len(normalized_parent_prefix) + 1,
             }
             router_group[decision_key] = unit
         elif unit["selected_action"] != normalized_action:
@@ -288,12 +289,12 @@ def attach_training_rewards_to_group_index(
     }
 
 
-def _question_reward_stats(group_index: Dict[str, Any]) -> Dict[Any, Tuple[float, float]]:
-    """Router fallback moments, with one equally weighted outcome per trajectory."""
+def _router_trajectory_z_scores(group_index: Dict[str, Any]) -> dict:
+    """Standardize shaped outcomes within each question, counting each trajectory once."""
     episode_rewards = group_index.get("episode_rewards")
     rewards_by_uid = defaultdict(dict)
     if episode_rewards is not None:
-        for (uid, _), decisions in group_index["router_groups"].items():
+        for (uid, _, _), decisions in group_index["router_groups"].items():
             outcomes = rewards_by_uid[uid]
             for (traj, _, _), unit in decisions.items():
                 # Only Router rows carry the shaped trajectory outcome. The
@@ -310,13 +311,15 @@ def _question_reward_stats(group_index: Dict[str, Any]) -> Dict[Any, Tuple[float
         for (uid, traj), rewards in calls.items():
             rewards_by_uid[uid][traj] = math.fsum(rewards) / len(rewards)
 
-    stats = {}
+    z_scores = {}
     for uid, outcomes in rewards_by_uid.items():
         values = outcomes.values()
         mean = math.fsum(values) / len(values)
         variance = math.fsum((value - mean) ** 2 for value in values) / len(values)
-        stats[uid] = (mean, math.sqrt(variance))
-    return stats
+        std = math.sqrt(variance)
+        for traj, reward in outcomes.items():
+            z_scores[uid, traj] = (reward - mean) / std if std else 0.0
+    return z_scores
 
 
 def compute_subagent_credit(
@@ -377,65 +380,60 @@ def compute_subagent_credit(
     }
 
 
-def compute_router_credit(
-    group_index: Dict[str, Any],
-    singleton_fallback: bool = False,
-) -> Dict[str, Any]:
-    """Compute response-relative credit for deduplicated Router units.
+def compute_router_credit(group_index: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare valid choices to other actions on other trajectories in the bucket.
 
-    Every distinct decision in a ``(uid, parent_prefix_key)`` group receives
-    its own trajectory reward minus the group mean. Grouping by prefix keeps
-    the comparison between trajectories that made the same routing choices so
-    far; unlike action-level credit, a group where every trajectory picked the
-    same action still yields credit whenever their outcomes differ.
-
-    With ``singleton_fallback``, a decision whose prefix occurs in only one
-    trajectory cannot be compared inside its own group (the mean is that
-    trajectory's own reward), so it falls back to the question-level mean and
-    std over distinct trajectories.
-
-    ``router_action_statistics`` is retained for diagnostics and no longer
-    enters the credit.
+    Each real decision votes once with its trajectory's question-normalized
+    outcome. Invalid choices and decisions without a comparison get zero.
     """
-    unit_rewards = group_index["router_unit_rewards"]
-    question_stats = _question_reward_stats(group_index) if singleton_fallback else {}
-    unit_credits: Dict[Tuple[Any, ...], Any] = {}
-    group_baselines: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
-    std_overrides: Dict[Tuple[Any, ...], float] = {}
-    action_statistics: Dict[Tuple[Any, Tuple[Any, ...]], Dict[Any, Dict[str, Any]]] = {}
-    row_credits: Dict[int, Any] = {}
+    z_scores = _router_trajectory_z_scores(group_index)
+    row_credits = {}
+    unit_credits = {}
+    peer_counts = {}
+    action_statistics = {}
+    for bucket, decisions in group_index["router_groups"].items():
+        uid = bucket[0]
+        action_counts = defaultdict(int)
+        action_sums = defaultdict(float)
+        traj_counts = defaultdict(int)
+        cell_counts = defaultdict(int)
+        for (traj, _, _), unit in decisions.items():
+            action = unit["selected_action"]
+            if action == "__INVALID__":
+                continue
+            action_counts[action] += 1
+            action_sums[action] += z_scores[uid, traj]
+            traj_counts[traj] += 1
+            cell_counts[traj, action] += 1
 
-    for group_key, decision_units in group_index["router_groups"].items():
-        rewards = [unit_rewards[(group_key, decision_key)] for decision_key in decision_units]
-        baseline = sum(rewards) / len(rewards)
-        if singleton_fallback and len(decision_units) == 1:
-            baseline, std = question_stats[group_key[0]]
-            std_overrides[group_key] = std
-
-        action_rewards: Dict[Any, List[Any]] = defaultdict(list)
-        for decision_key, unit in decision_units.items():
-            action_rewards[unit["selected_action"]].append(unit_rewards[(group_key, decision_key)])
-        action_statistics[group_key] = {
-            action: {
-                "count": len(action_values),
-                "probability": len(action_values) / len(rewards),
-                "mean_reward": sum(action_values) / len(action_values),
-            }
-            for action, action_values in action_rewards.items()
+        total_count = sum(action_counts.values())
+        total_z = math.fsum(action_sums.values())
+        action_statistics[bucket] = {
+            action: {"count": count, "mean_z": action_sums[action] / count}
+            for action, count in action_counts.items()
         }
-
-        group_baselines[group_key] = baseline
-        for decision_key, unit in decision_units.items():
-            unit_key = (group_key, decision_key)
-            credit = unit_rewards[unit_key] - baseline
-            unit_credits[unit_key] = credit
-            for row_index in unit["row_indices"]:
-                row_credits[row_index] = credit
+        for decision, unit in decisions.items():
+            traj = decision[0]
+            action = unit["selected_action"]
+            peers = 0
+            credit = 0.0
+            if action != "__INVALID__":
+                z = z_scores[uid, traj]
+                # A trajectory can revisit this bucket after choosing a different
+                # action. Its own terminal reward cannot be an independent peer.
+                own_other = traj_counts[traj] - cell_counts[traj, action]
+                peers = total_count - action_counts[action] - own_other
+                if peers:
+                    baseline = (total_z - action_sums[action] - own_other * z) / peers
+                    credit = z - baseline
+            peer_counts[bucket, decision] = peers
+            unit_credits[bucket, decision] = credit
+            for row in unit["row_indices"]:
+                row_credits[row] = credit
 
     return {
         "router_unit_credits": unit_credits,
-        "router_group_baselines": group_baselines,
-        "router_std_overrides": std_overrides,
+        "router_peer_counts": peer_counts,
         "router_action_statistics": action_statistics,
         "router_row_credits": row_credits,
     }
@@ -448,7 +446,7 @@ def compute_router_subagent_credit(
     """Compute both credit tables without mutating the training batch."""
     return {
         **compute_subagent_credit(group_index, singleton_fallback=singleton_fallback),
-        **compute_router_credit(group_index, singleton_fallback=singleton_fallback),
+        **compute_router_credit(group_index),
     }
 
 
@@ -462,10 +460,9 @@ def normalize_router_subagent_credit(
 
     Each role call uses the population standard deviation of its baseline's
     peers. With a single or constant reference, keep the unscaled credit.
-    Router decisions use their existing prefix-group standard deviation.
+    Router credits already use question-normalized trajectory outcomes.
     """
     subagent_unit_credits = credit_result["subagent_unit_credits"]
-    router_unit_credits = credit_result["router_unit_credits"]
 
     subagent_unit_advantages: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
     subagent_row_advantages: Dict[int, Any] = {}
@@ -479,34 +476,11 @@ def normalize_router_subagent_credit(
             for row_index in row_indices:
                 subagent_row_advantages[row_index] = advantage
 
-    router_unit_advantages: Dict[Tuple[Any, ...], Any] = {}
-    router_group_stds: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
-    router_row_advantages: Dict[int, Any] = {}
-    # Singleton groups fall back to the question-level std, matching the
-    # question-level baseline used for their credit.
-    router_std_overrides = credit_result.get("router_std_overrides", {})
-    for group_key, decision_units in group_index["router_groups"].items():
-        if group_key in router_std_overrides:
-            std = router_std_overrides[group_key]
-        else:
-            credits = [router_unit_credits[(group_key, decision_key)] for decision_key in decision_units]
-            variance = sum(credit * credit for credit in credits) / len(credits)
-            std = math.sqrt(variance)
-        router_group_stds[group_key] = std
-        scale = std + epsilon if norm_adv_by_std_in_grpo else 1.0
-        for decision_key, unit in decision_units.items():
-            unit_key = (group_key, decision_key)
-            advantage = router_unit_credits[unit_key] / scale
-            router_unit_advantages[unit_key] = advantage
-            for row_index in unit["row_indices"]:
-                router_row_advantages[row_index] = advantage
-
     return {
         "subagent_unit_advantages": subagent_unit_advantages,
         "subagent_row_advantages": subagent_row_advantages,
-        "router_unit_advantages": router_unit_advantages,
-        "router_group_stds": router_group_stds,
-        "router_row_advantages": router_row_advantages,
+        "router_unit_advantages": credit_result["router_unit_credits"],
+        "router_row_advantages": credit_result["router_row_credits"],
     }
 
 

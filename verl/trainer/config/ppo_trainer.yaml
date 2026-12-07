@@ -267,7 +267,7 @@ algorithm:
   group_by_agent_id: False # Whether to group by both uid and agent_id in group-aware advantage computation (Dr. MAS)
   credit_mode: standard # [standard, router_subagent]
   # With no other trajectory calling the role, use other trajectories' raw
-  # question outcomes as the baseline. Also enables Router singleton fallback.
+  # question outcomes as the SubAgent baseline.
   credit_singleton_fallback: True
   use_kl_in_reward: False
   kl_penalty: kl  # how to estimate kl divergence
