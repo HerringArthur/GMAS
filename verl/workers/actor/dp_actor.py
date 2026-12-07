@@ -20,6 +20,7 @@ Single Process Actor
 import itertools
 import inspect
 import logging
+import math
 import os
 import time
 from contextlib import nullcontext
@@ -437,29 +438,19 @@ class DataParallelPPOActor(BasePPOActor):
         )
 
     def _clip_gradients(self, max_norm):
-        """Clip the actor's current gradients and return the pre-clip norm.
-
-        Shared by the PPO step and by the router-entropy term, which is clipped
-        on its own so the two objectives do not compete for one budget.
-        """
+        """Clip the actor's current gradients and return the pre-clip norm."""
         if isinstance(self.actor_module, FSDP):
             return self.actor_module.clip_grad_norm_(max_norm=max_norm)
-        if isinstance(self.actor_module, FSDPModule):
+        if FSDPModule is not None and isinstance(self.actor_module, FSDPModule):
             return fsdp2_clip_grad_norm_(self.actor_module.parameters(), max_norm=max_norm)
         return torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=max_norm)
 
-    def _clip_router_entropy_grads(self, metrics, wg_id):
-        """Bound the router-entropy gradient before it joins the PPO gradient.
-
-        PPO and the regulariser are clipped separately. Sharing one clip meant
-        a large entropy gradient scaled the PPO direction down by the same
-        factor; a dedicated budget keeps the entropy contribution bounded.
-        """
-        budget = self.config.get("router_entropy_grad_clip", 0.1)
-        if budget is None or float(budget) <= 0:
-            return
-        norm = self._clip_gradients(float(budget))
-        append_to_dict(metrics, {f"actor/{wg_id}/router_entropy_grad_norm": float(norm)})
+    def _current_grad_norm(self):
+        """Use the optimizer's sharding-aware norm with an unbounded clip."""
+        norm = self._clip_gradients(float("inf"))
+        if hasattr(norm, "full_tensor"):  # FSDP2 may return a DTensor scalar
+            norm = norm.full_tensor()
+        return float(norm)
 
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
@@ -748,7 +739,6 @@ class DataParallelPPOActor(BasePPOActor):
         route_ids = data.meta_info["router_entropy_route_ids"]
         Q = int(data.meta_info["router_entropy_Q"])            # bug #1：Q 由 driver 下发，不再本地 max
         tau = float(data.meta_info["router_entropy_tau"])      # bug #5：tau/beta 与 driver 同一来源
-        beta = float(data.meta_info["router_entropy_beta"])
         wg_id = data.non_tensor_batch["wg_id"][0]
         sp = self.ulysses_sequence_parallel_size
         # bug #4：preprocess_data 已在 SP 组内复制数据；D 取 DP 世界大小，聚合后再除 sp 抵消重复
@@ -773,7 +763,7 @@ class DataParallelPPOActor(BasePPOActor):
             # All ranks agree on this branch. Normally Q == 0 is handled by
             # the driver; retain the objective if a zero-weight batch arrives.
             return {
-                f"actor/{wg_id}/router_entropy_loss": beta * max(tau, 0.0),
+                f"actor/{wg_id}/router_entropy_loss": max(tau, 0.0),
                 f"actor/{wg_id}/router_entropy_below_tau": Q if tau > 0 else 0,
             }
         row_idx = torch.nonzero(row_keep, as_tuple=False).flatten()
@@ -817,7 +807,7 @@ class DataParallelPPOActor(BasePPOActor):
         # 得到逐候选的梯度种子，供下面分块重算反传。
         z_node = z_all.clone().requires_grad_(True)
         h_node = _normalized_action_entropy(z_node, cand_valid)
-        loss_node = -(beta * D / Q) * (m[qid].float() * weight * h_node).sum()
+        loss_node = -(D / Q) * (m[qid].float() * weight * h_node).sum()
         loss_node.backward()
         grad_z = z_node.grad                                   # (n_local, K)
 
@@ -829,9 +819,9 @@ class DataParallelPPOActor(BasePPOActor):
         backward_calls = self._backward_router_candidate_grad(sub_batch, route_ids, temperature, grad_z)
         finished = self._router_timestamp()
 
-        # (3) 日志：真实损失 β/Q Σ max(0, τ − h̄_q)
+        # Unweighted entropy hinge. Beta sets the budget at gradient merge time.
         with torch.no_grad():
-            real_loss = (beta / Q) * torch.clamp(tau - sum_u_h, min=0.0).sum()
+            real_loss = torch.clamp(tau - sum_u_h, min=0.0).mean()
         return {
             f"actor/{wg_id}/router_entropy_loss": real_loss.item(),
             f"actor/{wg_id}/router_entropy_below_tau": int(m.sum().item()),
@@ -869,13 +859,29 @@ class DataParallelPPOActor(BasePPOActor):
             if param.requires_grad and param.grad is not None
         ]
 
-    def _accumulate_param_grads(self, snapshot):
+    def _accumulate_param_grads(self, snapshot, scale=1.0):
         """Add a snapshot produced by ``_snapshot_param_grads`` to live grads."""
         for param, grad in snapshot:
             if param.grad is None:
-                param.grad = grad.clone()
+                param.grad = grad.mul(scale)
             else:
-                param.grad.add_(grad)
+                param.grad.add_(grad, alpha=scale)
+
+    def _merge_router_entropy_grads(self, snapshot, entropy_norm, beta, metrics, wg_id):
+        """Cap the entropy contribution using this mini-batch's completed PPO gradient."""
+        ppo_norm = self._current_grad_norm()
+        budget = beta * ppo_norm
+        scale = min(1.0, budget / entropy_norm) if entropy_norm > 0 else 0.0
+        if not math.isfinite(entropy_norm):
+            # Preserve nonfinite gradients for the optimizer's skip check.
+            scale = 1.0
+        if scale:
+            self._accumulate_param_grads(snapshot, scale)
+        append_to_dict(metrics, {
+            f"actor/{wg_id}/router_entropy_grad_norm": entropy_norm,
+            f"actor/{wg_id}/router_entropy_grad_budget": budget,
+            f"actor/{wg_id}/router_entropy_grad_scale": scale,
+        })
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
@@ -929,6 +935,11 @@ class DataParallelPPOActor(BasePPOActor):
 
         metrics = {}
         router_entropy_enabled = full_data.meta_info.get(f"{wg_id}/router_entropy_enabled", False)
+        if router_entropy_enabled:
+            beta = float(full_data.meta_info["router_entropy_beta"])
+            if not math.isfinite(beta) or beta < 0:
+                raise ValueError("router_entropy_beta must be a finite, nonnegative gradient budget ratio")
+            router_entropy_enabled = beta > 0
         # Re-running the router-entropy term per inner minibatch costs ~10 full
         # sweeps over the router rows (probe + seeded backward) per
         # update_actor, which dominated training time. Compute it once per
@@ -940,7 +951,7 @@ class DataParallelPPOActor(BasePPOActor):
             if router_entropy_enabled and router_entropy_once:
                 self.actor_optimizer.zero_grad()
                 append_to_dict(metrics, self._router_entropy_step(full_data, temperature))
-                self._clip_router_entropy_grads(metrics, wg_id)
+                entropy_norm = self._current_grad_norm()
                 entropy_grads = self._snapshot_param_grads()
                 self.actor_optimizer.zero_grad()
 
@@ -973,6 +984,9 @@ class DataParallelPPOActor(BasePPOActor):
                 if router_entropy_enabled and not router_entropy_once:
                     entropy_metrics = self._router_entropy_step(full_data, temperature)
                     append_to_dict(metrics, entropy_metrics)
+                    entropy_norm = self._current_grad_norm()
+                    entropy_grads = self._snapshot_param_grads()
+                    self.actor_optimizer.zero_grad()
 
                 for data in micro_batches:
                     # Support all hardwares
@@ -1071,7 +1085,7 @@ class DataParallelPPOActor(BasePPOActor):
                     append_to_dict(metrics, data)
 
                 if entropy_grads is not None:
-                    self._accumulate_param_grads(entropy_grads)
+                    self._merge_router_entropy_grads(entropy_grads, entropy_norm, beta, metrics, wg_id)
                 grad_norm = self._optimizer_step()
                 data = {f"actor/{wg_id}/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, data)

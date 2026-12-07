@@ -100,29 +100,18 @@ def test_clip_gradients_returns_the_preclip_norm_and_scales():
     assert clipped <= 0.1 + 1e-5
 
 
-def test_entropy_budget_bounds_the_regulariser_gradient():
+def test_cached_entropy_gradient_uses_each_minibatch_ppo_budget():
     actor = _make_actor()
-    actor.config = {"router_entropy_grad_clip": 0.1}
     _fill_grads(actor, 1.0)
+    entropy_norm = actor._current_grad_norm()
+    snapshot = actor._snapshot_param_grads()
 
-    metrics = {}
-    actor._clip_router_entropy_grads(metrics, "wg")
-
-    clipped = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
-    assert clipped <= 0.1 + 1e-5
-    assert "actor/wg/router_entropy_grad_norm" in metrics
-
-
-def test_entropy_budget_can_be_disabled():
-    actor = _make_actor()
-    actor.config = {"router_entropy_grad_clip": 0.0}
-    _fill_grads(actor, 1.0)
-    before = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
-
-    actor._clip_router_entropy_grads({}, "wg")
-
-    after = sum(float(param.grad.norm() ** 2) for param in actor.actor_module.parameters()) ** 0.5
-    assert abs(after - before) < 1e-6
+    for ppo_value, expected_scale in [(2.0, 0.2), (12.0, 1.0), (0.0, 0.0)]:
+        _fill_grads(actor, ppo_value)
+        actor._merge_router_entropy_grads(snapshot, entropy_norm, 0.1, {}, "wg")
+        for param, cached in snapshot:
+            torch.testing.assert_close(param.grad, torch.full_like(param, ppo_value + expected_scale))
+            torch.testing.assert_close(cached, torch.ones_like(param))
 
 
 def test_replay_does_not_alias_the_snapshot():

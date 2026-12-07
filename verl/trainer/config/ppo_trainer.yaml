@@ -58,9 +58,7 @@ actor_rollout_ref:
     loss_agg_mode: "token-mean" # / "seq-mean-token-sum" / "seq-mean-token-mean"
     entropy_coeff: 0.001
     router_entropy_tau: null    # τ：题目平均动作熵下限（null 关闭 router 动作级熵正则）
-    router_entropy_beta: 1.0    # β：熵正则强度
-    # 熵正则单独的梯度范数上限。PPO 与熵项分别裁剪；否则熵梯度会把 PPO 的方向按同一比例压小。
-    router_entropy_grad_clip: 0.1
+    router_entropy_beta: 1.0    # 每个 mini-batch 的熵梯度范数上限 = β × 当步 PPO 梯度范数
     # Router action candidates have a different shape from PPO samples. Keep
     # their scheduling independent so PPO microbatches need not force many
     # tiny FSDP forward/backward calls. These limits affect memory and should

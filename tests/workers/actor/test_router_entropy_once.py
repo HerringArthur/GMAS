@@ -96,7 +96,7 @@ def test_gradient_is_replayed_before_the_optimizer_step():
         for node in ast.walk(fn)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_accumulate_param_grads"
+        and node.func.attr == "_merge_router_entropy_grads"
     ]
     steps = [
         node

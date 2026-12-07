@@ -130,7 +130,7 @@ def _exhaustive(actor, data, temperature=0.7):
     z = logp.masked_fill(~cmask, 0).sum(-1).view(n, k)
     h = normalized_entropy(z, b["entropy_cand_mask"].any(-1))
     sums = torch.zeros(2).scatter_add(0, b["entropy_qid"], b["entropy_weight"] * h)
-    loss = data.meta_info["router_entropy_beta"] / 2 * (data.meta_info["router_entropy_tau"] - sums).clamp_min(0).sum()
+    loss = (data.meta_info["router_entropy_tau"] - sums).clamp_min(0).mean()
     return loss
 
 
@@ -165,7 +165,7 @@ def test_zero_weight_batch_needs_no_model_calls():
     metrics = actor._router_entropy_step(data, 0.7)
     assert actor.forward_calls == 0
     assert actor.table.grad is None
-    assert metrics["actor/router/router_entropy_loss"] == pytest.approx(0.33)
+    assert metrics["actor/router/router_entropy_loss"] == pytest.approx(1.1)
 
 
 def test_empty_rank_executes_remote_schedule_with_zero_gradient(monkeypatch):
