@@ -40,6 +40,10 @@ def output(role, valid=True, **metadata):
 
 
 class DecisionCountTests(unittest.TestCase):
+    def test_verify_retrieval_breaks_repeated_verify(self):
+        rows = [route("VERIFY"), output("VERIFY", search_executable=True), route("VERIFY")]
+        np.testing.assert_array_equal(shaping.redundant_router_decision_counts([rows]), [0])
+
     def test_verify_report_alone_is_not_new_evidence_for_another_verify(self):
         rows = [route("VERIFY"), output("VERIFY"), route("VERIFY")]
         counts = shaping.redundant_router_decision_counts([rows])

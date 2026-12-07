@@ -33,7 +33,7 @@ ROLE_DESCRIPTIONS = {
     },
     "search": {
         "SEARCH": "Write a search query. The environment executes it automatically before your next decision.",
-        "VERIFY": "Review retrieved evidence for ANSWER. Read the correction if one is given. A no supplies a query for SEARCH.",
+        "VERIFY": "Check retrieved evidence for ANSWER. If evidence is missing, VERIFY triggers a targeted search automatically when retrieval is available.",
         "ANSWER": "Use the available evidence to write or correct an answer.",
     },
 }
@@ -95,7 +95,7 @@ class RouterAgent(BaseAgent):
         if last_search_step:
             role_prompt += (
                 "\nThis is the final environment step. SEARCH is unavailable. "
-                "Prepare or check an answer, then submit it with FINISH.\n"
+                "VERIFY can still review the evidence, but retrieval is closed. Prepare or check an answer, then submit it with FINISH.\n"
             )
         role_prompt += (
             "\n# Output Format\n"

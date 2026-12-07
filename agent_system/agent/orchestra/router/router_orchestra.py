@@ -36,15 +36,16 @@ Agent contract:
   Math SOLVE/REVISE use math_projection;
   math VERIFY checks verify tags with general_projection. All math roles
   preserve complete responses. Search VERIFY requires one terminal yes/no verdict
-  and preserves the complete report.
+  and preserves the complete report. Before the final step, a negative report
+  supplies a separate tagged search action for immediate environment execution.
   Role agents supply an empty ``selected_role`` field.
   This module does not parse model-generated tags.
   Orchestra attaches ``parent_prefix_key`` to each batch for Router credit.
   Role credit uses the task and role identity, independently of this prefix.
   Valid role responses and executable SEARCH queries update team_context. Only
-  SOLVE/REVISE in math and SEARCH/ANSWER in search update text_actions. Answer
+  SOLVE/REVISE in math and SEARCH/VERIFY queries or ANSWER in search update text_actions. Answer
   roles also save candidate_answers, which FINISH copies into text_actions.
-  An executable SEARCH query pauses that sample for environment execution.
+  An executable query pauses that sample for environment execution.
 
 Example configuration, alongside a matching agent-to-worker-group mapping::
 
@@ -172,7 +173,7 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
 
     def save_to_buffer(self, name: str, batch: DataProto):
         # All role rows need the same metadata columns when the collector
-        # collates them. Non-SEARCH calls never carry an executable query.
+        # collates them. Only search-scene SEARCH and VERIFY can issue queries.
         batch.non_tensor_batch.setdefault(
             "search_executable",
             np.zeros_like(batch.non_tensor_batch["is_action_valid"], dtype=bool),
@@ -268,10 +269,11 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
                 self.role_paths[i] += (role,)
             batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys.copy()
             valid_mask = role_mask & batch.non_tensor_batch["is_action_valid"]
-            is_search = scene == "search" and role == "SEARCH"
-            usable_mask = valid_mask
-            if is_search:
-                usable_mask = role_mask & batch.non_tensor_batch["search_executable"]
+            # SEARCH returns the tagged action directly. VERIFY returns a full
+            # report for team context and a separate query for the environment.
+            query_mask = role_mask & batch.non_tensor_batch.get("search_executable", False)
+            search_actions = batch.non_tensor_batch.pop("search_action", responses)
+            usable_mask = valid_mask | query_mask
             self.team_context = update_team_context(
                 role, self.team_context, responses, usable_mask,
                 step=step, max_context_runs=self.max_context_runs,
@@ -283,10 +285,10 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             )
             if update_answer:
                 self.candidate_answers = update_text_action(self.candidate_answers, responses, valid_mask)
-            if update_answer or is_search:
-                self.text_actions = update_text_action(self.text_actions, responses, usable_mask)
-            if is_search:
-                self.return_reasons[usable_mask] = "search"
+                self.text_actions = update_text_action(self.text_actions, responses, valid_mask)
+            if query_mask.any():
+                self.text_actions = update_text_action(self.text_actions, search_actions, query_mask)
+                self.return_reasons[query_mask] = "search"
             self.save_to_buffer(role, batch)
 
         return self.text_actions.copy(), self.multiagent_batch_buffer

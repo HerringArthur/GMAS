@@ -59,7 +59,7 @@ def redundant_router_decision_counts(
                     if action == previous_action:
                         counts[index] += 1
                     previous_action = action
-            elif role == "SEARCH":
+            elif role == "SEARCH" or row.get("search_executable", False):
                 # This is also the orchestra's criterion for executing the query.
                 if row.get("search_executable", valid):
                     previous_action = None
