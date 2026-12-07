@@ -173,27 +173,54 @@ class SamplingMetricsTests(unittest.TestCase):
         collector.collect(FakeBatch(), None, None, reserve_batches=reserves())
         self.assertEqual(collector.questions, [list("ABC")])
 
-    def test_trainer_reserves_feed_rollout_and_stop_at_round_budget(self):
+    def test_reserves_follow_subset_sampler_and_preserve_primary_order(self):
         class DatasetBatch(FakeBatch):
             from_single_dict = classmethod(lambda cls, rows: cls(rows))
 
             def select(self, *, batch_keys, non_tensor_batch_keys):
-                assert non_tensor_batch_keys == ["env_kwargs"]
                 return self
 
+            def __getitem__(self, key):
+                return DatasetBatch(self.questions[key])
+
         collector = ScriptedCollector([[0] * 6, [0, 1] * 3])
-        data = list("ABCDEFGHIJKLMNO")
-        trainer = SimpleNamespace(config=collector.config, train_dataset=data,
-                                  train_dataloader=SimpleNamespace(collate_fn=list))
+        dataset = list("ABCDEFGHIJKLMNO")
+        # A restricted sampler with a repeated draw and non-sequential order.
+        sampled_indices = [[1, 8, 4], [8, 6, 14], [3, 1, 14], [0, 14, 4]]
+        sampled = [[dataset[i] for i in indices] for indices in sampled_indices]
+        epoch = pool.TrainingBatchLookahead(sampled, checkpointing=False)
+        primary = iter(epoch)
+        trainer = SimpleNamespace(config=collector.config, _train_batch_lookahead=epoch)
         FLOW["DataProto"] = DatasetBatch
-        reserves = FLOW["_reserve_prompt_batches"](trainer, [], ["env_kwargs"], "1:25")
-        result = collector.collect(FakeBatch(), None, None, reserve_batches=reserves)
-        generated = sum(collector.questions, [])
-        self.assertEqual(len(set(generated)), 6)
-        self.assertTrue(set(generated).issubset(data))
+        reserves = FLOW["_reserve_prompt_batches"](trainer, [], ["env_kwargs"])
+        result = collector.collect(FakeBatch(next(primary)), None, None, reserve_batches=reserves)
+        self.assertEqual(collector.questions, [list("BIE"), list("GOD")])
+        self.assertEqual(list(primary), sampled[1:])
         metrics = result.meta_info["unfiltered_sampling_metrics"]
         self.assertEqual(metrics["episode/unfiltered/all_wrong_groups"], 3)
         self.assertEqual(metrics["episode/unfiltered/avg@2"], .25)
+
+    def test_checkpoint_resumes_at_next_primary_after_peeking_to_epoch_end(self):
+        class Loader:
+            def __init__(self, cursor=0):
+                self.cursor = cursor
+
+            def __iter__(self):
+                while self.cursor < 4:
+                    self.cursor += 1
+                    yield self.cursor
+
+            def state_dict(self):
+                return {"cursor": self.cursor}
+
+        epoch = pool.TrainingBatchLookahead(Loader(), checkpointing=True)
+        primary = iter(epoch)
+        self.assertEqual(next(primary), 1)
+        self.assertEqual(list(epoch.upcoming()), [2, 3, 4])
+        self.assertEqual(next(primary), 2)
+        resumed = pool.TrainingBatchLookahead(Loader(**epoch.state_dict()), checkpointing=True)
+        self.assertEqual(list(resumed), [3, 4])
+        self.assertEqual(list(primary), [3, 4])
 
     def test_single_remaining_deferred_question_can_be_revisited(self):
         collector = ScriptedCollector([[0, 0]])

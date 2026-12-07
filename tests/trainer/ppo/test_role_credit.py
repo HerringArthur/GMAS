@@ -5,12 +5,15 @@ allocation and model/distributed boundaries, as in the adjacent trainer tests.
 """
 
 import ast
+import importlib.util
+import json
 from collections import defaultdict
 from itertools import count
 import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -18,6 +21,10 @@ from tests.trainer.ppo import test_valid_action_training as training_support
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+spec = importlib.util.spec_from_file_location("diagnostics", ROOT / "verl/trainer/ppo/router_credit_diagnostics.py")
+diagnostics = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(diagnostics)
 
 
 def load_credit():
@@ -41,7 +48,8 @@ def load_credit():
     tree = ast.parse((ROOT / "verl/trainer/ppo/ray_trainer.py").read_text())
     compute = next(node for node in tree.body if getattr(node, "name", None) == "compute_advantage")
     nodes = [nodes[0], compute]
-    namespace.update(core_algos=core, AdvantageEstimator=SimpleNamespace(GAE="gae", GRPO="grpo"))
+    namespace.update(core_algos=core, router_credit_diagnostics=diagnostics.router_credit_diagnostics,
+                     AdvantageEstimator=SimpleNamespace(GAE="gae", GRPO="grpo"))
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
                  "<production-advantage>", "exec"), namespace)
     return core, namespace["compute_advantage"]
@@ -233,6 +241,31 @@ class RoleCreditTests(unittest.TestCase):
         self.assertAlmostEqual(credits["router_row_credits"][0], 0.5)
         self.assertAlmostEqual(normalized["router_row_advantages"][0], 0.5 / (0.5 + 1e-6))
 
+    def test_router_fallback_is_invariant_to_order_and_padding_with_format_penalties(self):
+        rows = [row("Router Agent", "A", .75, selected="SOLVE"),
+                row("Router Agent", "A", .75, valid=False),
+                row("Router Agent", "B", 0, selected="FINISH"),
+                row("Router Agent", "A", .75, prefix=("SOLVE",), valid=False),
+                row("SOLVE", "A", 1)]
+        scores = [.75, .65, 0, .65, 1]
+        deep = ("Q1", ("SOLVE",))
+        for has_metadata in (True, False):
+            for item in rows:
+                item["episode_rewards_raw"] = float(item["traj_uid"] == "A")
+                if not has_metadata:
+                    del item["episode_rewards"]
+            vote_a = .75 if has_metadata else (.75 + .65 + .65) / 3
+            expected = vote_a / 2
+            for order in ([0, 1, 2, 3, 4], [1, 0, 2, 3, 4], [4, 3, 3, 2, 1, 0]):
+                _, credits, norm = statistics([rows[i] for i in order], normalize=True,
+                                              rewards=[scores[i] for i in order], singleton_fallback=True)
+                self.assertAlmostEqual(credits["router_group_baselines"][deep], expected)
+                self.assertAlmostEqual(credits["router_std_overrides"][deep], expected)
+                for i, original in enumerate(order):
+                    if original == 3:
+                        self.assertAlmostEqual(credits["router_row_credits"][i], .65 - expected)
+                        self.assertAlmostEqual(norm["router_row_advantages"][i], (.65 - expected) / (expected + 1e-6))
+
     def test_router_singleton_fallback_disabled_keeps_zero_credit(self):
         rows = [
             row("Router Agent", "T1", 1, prefix=("SEARCH",), selected="ANSWER", step=2),
@@ -253,6 +286,38 @@ class RoleCreditTests(unittest.TestCase):
         advantages = core.build_token_level_credit_advantage(reordered, mask)
         expected = core.build_token_level_credit_advantage(original, np.ones((len(rows), 3)))[order] * mask
         np.testing.assert_array_equal(advantages, expected)
+
+    def test_router_diagnostics_use_real_decisions_and_masked_pre_kl_tokens(self):
+        root = row("Router Agent", "T1", 1, selected="SOLVE")
+        rows = [root, row("Router Agent", "T2", 1, selected="SOLVE"),
+                row("Router Agent", "T1", 1, prefix=("SOLVE",), valid=False),
+                root, row("SOLVE", "T1", 1)]
+        scores = [1, 1, .75, 1, 1]
+        mask = [[0, 1, 1], [0, 1, 0], [0, 1, 0], [0, 1, 1], [0, 1, 1]]
+        batch = training_support.Batch({
+            "token_level_scores": training_support.tensor([[0, r] for r in scores]),
+            "response_mask": training_support.tensor(np.ones((5, 2))),
+            "loss_mask": training_support.tensor(mask),
+            "kl_penalty": training_support.tensor(np.ones((5, 2))),
+        }, metadata(rows))
+        for fallback in (True, False):
+            compute_advantage(batch, adv_estimator="grpo", credit_mode="router_subagent", multi_turn=True,
+                              credit_singleton_fallback=fallback)
+            metrics, actions = batch.meta_info["router_credit_diagnostics"]
+            self.assertEqual(metrics["router_credit/decisions"], 3)
+            self.assertEqual(metrics["router_credit/tokens"], 4)
+            self.assertEqual(metrics["router_credit/singleton_fallback_fraction"], 1 / 3 if fallback else 0)
+            self.assertEqual(metrics["router_credit/depth_2/singleton_fallback_fraction"], int(fallback))
+            self.assertEqual(metrics["router_credit/zero_credit_token_fraction"], .75 if fallback else 1)
+            self.assertEqual(metrics["router_credit/depth_1/zero_credit_token_fraction"], 1)
+            self.assertEqual(batch.batch["advantages"][0, 0], 1)  # KL nonzero even though credit is zero
+            with TemporaryDirectory() as run_dir:
+                diagnostics.write_router_credit_actions(run_dir, 9, actions)
+                path = Path(run_dir) / "router_credit/step_9.jsonl"
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual([(r["uid"], r["parent_prefix_key"], r["action"], r["count"], r["mean_reward"])
+                              for r in records], [("Q1", [], "SOLVE", 2, 1), ("Q1", ["SOLVE"], "__INVALID__", 1, .75)])
+            self.assertEqual(records[1]["singleton_fallback"], fallback)
 
     def test_custom_advantage_uses_actual_format_penalty_and_adds_kl_only_once(self):
         for role in ["SEARCH", "Router Agent"]:

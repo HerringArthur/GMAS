@@ -22,7 +22,6 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
-import random
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -57,6 +56,7 @@ from verl.trainer.ppo.metric_utils import (
     compute_pass_at_k_and_avg_at_k,
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
+from verl.trainer.ppo.router_credit_diagnostics import router_credit_diagnostics, write_router_credit_actions
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.metric import (
     reduce_metrics,
@@ -74,6 +74,7 @@ from agent_system.multi_turn_rollout import (
     get_valid_action_mask,
 )
 from agent_system.agent.utils import build_wg_ids, normalize_agent_id, normalize_model_id
+from agent_system.multi_turn_rollout.prompt_pool import TrainingBatchLookahead
 from agent_system.multi_turn_rollout.utils import available_roles_for
 
 WorkerType = Type[Worker]
@@ -421,6 +422,9 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             credit_advantages = core_algos.build_token_level_credit_advantage(
                 normalized_credit,
                 grpo_calculation_mask,
+            )
+            data.meta_info["router_credit_diagnostics"] = router_credit_diagnostics(
+                group_index, credit_result, credit_advantages, grpo_calculation_mask,
             )
             if "kl_penalty" in data.batch.keys():
                 kl_penalty_rewards = data.batch["kl_penalty"]
@@ -818,15 +822,16 @@ class RayPPOTrainer:
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
-    def _reserve_prompt_batches(self, batch_keys, non_tensor_keys, seed):
-        """Load candidate rows from the training split only as rollout needs them."""
-        size = self.config.data.train_batch_size
-        limit = size * self.config.algorithm.filter_groups.max_num_gen_batches
-        indices = random.Random(seed).sample(range(len(self.train_dataset)), min(limit, len(self.train_dataset)))
-        for offset in range(0, len(indices), size):
-            rows = [self.train_dataset[i] for i in indices[offset:offset + size]]
-            batch = DataProto.from_single_dict(self.train_dataloader.collate_fn(rows))
-            yield batch.select(batch_keys=batch_keys, non_tensor_batch_keys=non_tensor_keys)
+    def _reserve_prompt_batches(self, batch_keys, non_tensor_keys):
+        """Read at most one candidate budget from the sampler's upcoming batches."""
+        remaining = self.config.data.train_batch_size * self.config.algorithm.filter_groups.max_num_gen_batches
+        for rows in self._train_batch_lookahead.upcoming():
+            batch = DataProto.from_single_dict(rows).select(batch_keys=batch_keys, non_tensor_batch_keys=non_tensor_keys)
+            if len(batch) >= remaining:
+                yield batch[:remaining]
+                return
+            remaining -= len(batch)
+            yield batch
 
     def _dump_generations(self, inputs, outputs, scores, reward_extra_infos_dict, dump_path):
         """Dump rollout/validation samples as JSONL."""
@@ -1187,7 +1192,8 @@ class RayPPOTrainer:
 
         # save dataloader
         dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
-        dataloader_state_dict = self.train_dataloader.state_dict()
+        source = getattr(self, "_train_batch_lookahead", self.train_dataloader)
+        dataloader_state_dict = source.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
         difficulty = getattr(self.traj_collector, "question_difficulty", None)
         if difficulty is not None:
@@ -1326,8 +1332,13 @@ class RayPPOTrainer:
         self.global_steps += 1
         last_val_metrics = None
 
+        dynamic_sampling = self.config.env.rollout.n > 1 and self.config.algorithm.filter_groups.enable
         for epoch in range(self.config.trainer.total_epochs):
-            for batch_dict in self.train_dataloader:
+            batches = self.train_dataloader
+            if dynamic_sampling:
+                batches = TrainingBatchLookahead(self.train_dataloader, checkpointing=self.config.trainer.save_freq > 0)
+                self._train_batch_lookahead = batches
+            for batch_dict in batches:
                 metrics = {}
                 timing_raw = {}
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
@@ -1350,11 +1361,11 @@ class RayPPOTrainer:
                 )
 
                 sampling_args = {}
-                if self.config.env.rollout.n > 1 and self.config.algorithm.filter_groups.enable:
+                if dynamic_sampling:
                     seed = f"{self.config.data.get('seed', 1)}:{self.global_steps}"
                     sampling_args = dict(
                         sampling_seed=seed,
-                        reserve_batches=self._reserve_prompt_batches(batch_keys_to_pop, non_tensor_batch_keys_to_pop, seed),
+                        reserve_batches=self._reserve_prompt_batches(batch_keys_to_pop, non_tensor_batch_keys_to_pop),
                     )
 
                 is_last_step = self.global_steps >= self.total_training_steps
@@ -1631,6 +1642,12 @@ class RayPPOTrainer:
                                 gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
                                 gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
                             )
+
+                            diagnostics = batch.meta_info.pop("router_credit_diagnostics", None)
+                            if diagnostics is not None:
+                                credit_metrics, action_rows = diagnostics
+                                metrics.update(credit_metrics)
+                                write_router_credit_actions(self.config.trainer.default_local_dir, self.global_steps, action_rows)
 
                         # update critic
                         if self.use_critic:

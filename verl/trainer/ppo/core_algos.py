@@ -288,31 +288,33 @@ def attach_training_rewards_to_group_index(
     }
 
 
-def _question_reward_stats(
-    group_index: Dict[str, Any],
-    unit_rewards: Dict[Tuple[Any, ...], Any],
-    groups_key: str = "subagent_groups",
-) -> Dict[Any, Tuple[float, float]]:
-    """Per-question reward mean and population std over distinct trajectories.
+def _question_reward_stats(group_index: Dict[str, Any]) -> Dict[Any, Tuple[float, float]]:
+    """Router fallback moments, with one equally weighted outcome per trajectory."""
+    episode_rewards = group_index.get("episode_rewards")
+    rewards_by_uid = defaultdict(dict)
+    if episode_rewards is not None:
+        for (uid, _), decisions in group_index["router_groups"].items():
+            outcomes = rewards_by_uid[uid]
+            for (traj, _, _), unit in decisions.items():
+                # Only Router rows carry the shaped trajectory outcome. The
+                # rollout collector assigns the same value to every such row.
+                reward = float(episode_rewards[unit["row_indices"][0]])
+                if outcomes.setdefault(traj, reward) != reward:
+                    raise ValueError(f"Inconsistent Router episode_rewards for uid={uid!r}, trajectory={traj!r}")
+    else:
+        # Score-only callers have no trajectory-level metadata. Give each
+        # trajectory one vote using the mean over its distinct Router calls.
+        calls = defaultdict(list)
+        for (bucket, decision), reward in group_index["router_unit_rewards"].items():
+            calls[(bucket[0], decision[0])].append(reward)
+        for (uid, traj), rewards in calls.items():
+            rewards_by_uid[uid][traj] = math.fsum(rewards) / len(rewards)
 
-    Works for both group tables: role groups are keyed by ``(uid, role)`` with
-    units ``(traj_uid, rollout_row_id)``, router groups by ``(uid, prefix)``
-    with units ``(traj_uid, env_step, rollout_row_id)``. In both cases the unit
-    key starts with ``traj_uid`` and every unit of one trajectory carries the
-    same episode reward, so the first unit seen per ``(uid, traj_uid)`` is
-    enough to count that trajectory once.
-    """
-    rewards_by_uid: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
-    for group_key, units in group_index[groups_key].items():
-        uid = group_key[0]
-        for unit_key in units:
-            rewards_by_uid[uid].setdefault(unit_key[0], unit_rewards[(group_key, unit_key)])
-
-    stats: Dict[Any, Tuple[float, float]] = {}
-    for uid, rewards in rewards_by_uid.items():
-        values = list(rewards.values())
-        mean = sum(values) / len(values)
-        variance = sum((value - mean) ** 2 for value in values) / len(values)
+    stats = {}
+    for uid, outcomes in rewards_by_uid.items():
+        values = outcomes.values()
+        mean = math.fsum(values) / len(values)
+        variance = math.fsum((value - mean) ** 2 for value in values) / len(values)
         stats[uid] = (mean, math.sqrt(variance))
     return stats
 
@@ -396,10 +398,7 @@ def compute_router_credit(
     enters the credit.
     """
     unit_rewards = group_index["router_unit_rewards"]
-    question_stats = (
-        _question_reward_stats(group_index, unit_rewards, groups_key="router_groups")
-        if singleton_fallback else {}
-    )
+    question_stats = _question_reward_stats(group_index) if singleton_fallback else {}
     unit_credits: Dict[Tuple[Any, ...], Any] = {}
     group_baselines: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
     std_overrides: Dict[Tuple[Any, ...], float] = {}
@@ -569,6 +568,7 @@ def build_router_subagent_group_index_from_batch(
         for uid, traj, raw in zip(non_tensor_batch["uid"], non_tensor_batch["traj_uid"], raw_rewards):
             raw_by_question[_normalize_group_scalar(uid)][_normalize_group_scalar(traj)] = float(raw)
     group_index["raw_rewards_by_question"] = dict(raw_by_question)
+    group_index["episode_rewards"] = non_tensor_batch.get("episode_rewards")
     # Format penalties are already in token_level_scores. token_level_rewards
     # can also contain KL, which this credit mode adds separately in the trainer.
     row_rewards = data.batch["token_level_scores"].sum(dim=-1).detach().cpu().tolist()

@@ -1,8 +1,52 @@
 """Question selection on the trainer process, before rollout replication."""
 import hashlib
+from collections import deque
+from copy import deepcopy
 from itertools import chain
 
 import numpy as np
+
+
+class TrainingBatchLookahead:
+    """Read reserves and primary batches from one sampler pass over the epoch."""
+
+    def __init__(self, loader, *, checkpointing):
+        self.loader = loader
+        self.source = iter(loader)
+        self.pending = deque()
+        self.checkpointing = checkpointing
+        self.exhausted = False
+
+    def __iter__(self):
+        while self.pending or not self.exhausted:
+            if self.pending:
+                batch, _ = self.pending.popleft()
+            else:
+                batch = next(self.source, None)
+                if batch is None:
+                    self.exhausted = True
+                    return
+            yield batch
+
+    def upcoming(self):
+        for batch, _ in self.pending:
+            yield batch
+        while not self.exhausted:
+            # A checkpoint must resume at the next primary batch, even if its
+            # rows have already appeared as reserves. Keep the loader's native
+            # state before each buffered batch so data.pt needs no new format.
+            before = deepcopy(self.loader.state_dict()) if self.checkpointing else None
+            batch = next(self.source, None)
+            if batch is None:
+                self.exhausted = True
+                return
+            self.pending.append((batch, before))
+            yield batch
+
+    def state_dict(self):
+        if self.pending:
+            return self.pending[0][1]
+        return self.loader.state_dict()
 
 
 def question_key(batch, index):
