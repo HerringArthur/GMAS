@@ -484,7 +484,11 @@ def filter_group_data(batch_list : List[Dict],
             assert batch_list[index][0]['uid'] == batch_list[group_indices[0]][0]['uid']
 
         # Check if all rewards in the group are the same
-        if not np.all(group_rewards == group_rewards[0]):
+        has_handoff_credit = any(
+            row.get("handoff_advantage", 0.0) > 0
+            for index in group_indices for row in batch_list[index]
+        )
+        if not np.all(group_rewards == group_rewards[0]) or has_handoff_credit:
             # If so, keep the entire group, otherwise, remove it
             keep_indices = np.concatenate((keep_indices, group_indices))
     

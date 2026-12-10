@@ -372,6 +372,37 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch["response_mask"] = compute_response_mask(data)
     if credit_mode == "router_subagent" and group_by_agent_id:
         raise ValueError("credit_mode='router_subagent' cannot be combined with group_by_agent_id=True.")
+    handoff_answers = np.asarray(
+        data.non_tensor_batch.get("handoff_is_answer", np.zeros(len(data.non_tensor_batch["uid"]), dtype=bool)), dtype=bool,
+    )
+    if handoff_answers.any():
+        if adv_estimator != AdvantageEstimator.GRPO:
+            raise ValueError("Handoff auxiliary samples require GRPO")
+        # Auxiliary answers must never change original trajectory means/stds or
+        # Router singleton fallbacks. Normalize only the untouched original set.
+        original_indices = np.flatnonzero(~handoff_answers)
+        mask = data.batch["response_mask"]
+        if multi_turn:
+            mask = data.batch["loss_mask"][:, -mask.size(1):]
+        advantages = torch.zeros_like(mask, dtype=torch.float32)
+        returns = torch.zeros_like(advantages)
+        if len(original_indices):
+            original = compute_advantage(
+                data.select_idxs(original_indices), adv_estimator, gamma, lam, num_repeat,
+                multi_turn, norm_adv_by_std_in_grpo, group_by_agent_id,
+                credit_mode, credit_singleton_fallback, step_advantage_w,
+                gigpo_mode, gigpo_enable_similarity, gigpo_similarity_thresh, **kwargs,
+            )
+            advantages[original_indices] = original.batch["advantages"]
+            returns[original_indices] = original.batch["returns"]
+        answer_indices = np.flatnonzero(handoff_answers)
+        # All retained answer rows are successful, each with independent +1.
+        advantages[answer_indices] = mask[answer_indices]
+        if "kl_penalty" in data.batch:
+            advantages[answer_indices] += data.batch["kl_penalty"][answer_indices] * mask[answer_indices]
+        returns[answer_indices] = advantages[answer_indices]
+        data.batch["advantages"], data.batch["returns"] = advantages, returns
+        return data
     # Determine grouping strategy based on configuration
     if group_by_agent_id:
         # Group by both uid and agent_id
@@ -506,6 +537,19 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch['returns'] = returns
     else:
         raise NotImplementedError
+    if "handoff_advantage" in data.non_tensor_batch:
+        if adv_estimator != AdvantageEstimator.GRPO:
+            raise ValueError("Handoff turn credit requires GRPO")
+        increment = torch.as_tensor(
+            np.asarray(data.non_tensor_batch["handoff_advantage"], dtype=np.float32),
+            device=data.batch["advantages"].device,
+        ).unsqueeze(-1)
+        mask = data.batch["response_mask"]
+        if multi_turn:
+            mask = data.batch["loss_mask"][:, -mask.size(1):]
+        # This is an independent turn-local increment, after all normalization.
+        data.batch["advantages"] = data.batch["advantages"] + increment * mask
+        data.batch["returns"] = data.batch["returns"] + increment * mask
     return data
 
 
@@ -1372,6 +1416,7 @@ class RayPPOTrainer:
                     # Capture collector-wide counts before worker splitting,
                     # padding or an empty training batch can alter the data.
                     metrics.update(batch.meta_info.pop("unfiltered_sampling_metrics", {}))
+                    metrics.update(batch.meta_info.pop("handoff_metrics", {}))
                     # Worker grouping and padding below destroy chronological call order.
                     metrics.update(compute_rollout_termination_metrics(batch))
                     metrics.update(compute_candidate_credit_metrics(batch))
@@ -1382,8 +1427,13 @@ class RayPPOTrainer:
                     # Capture actual trajectories before per-agent duplication/balancing.
                     if benchmark is not None:
                         with _timer("dump_rollout_samples", timing_raw):
+                            original_rollout = batch
+                            if "handoff_is_answer" in batch.non_tensor_batch:
+                                original_rollout = batch.select_idxs(np.flatnonzero(
+                                    ~np.asarray(batch.non_tensor_batch["handoff_is_answer"], dtype=bool)
+                                ))
                             metrics.update(benchmark.record_rollouts(
-                                batch, self.tokenizers, self.global_steps, input_questions
+                                original_rollout, self.tokenizers, self.global_steps, input_questions
                             ))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:

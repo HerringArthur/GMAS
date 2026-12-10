@@ -117,7 +117,10 @@ def compute_rollout_termination_metrics(rollout: DataProto) -> Dict[str, float]:
         return {}
 
     last_reason = {}
-    for traj, reason in zip(rollout.non_tensor_batch["traj_uid"], reasons):
+    auxiliary = rollout.non_tensor_batch.get("handoff_is_answer")
+    for index, (traj, reason) in enumerate(zip(rollout.non_tensor_batch["traj_uid"], reasons)):
+        if auxiliary is not None and auxiliary[index]:
+            continue
         if reason:
             last_reason[traj] = reason
 
@@ -138,6 +141,8 @@ def compute_candidate_credit_metrics(rollout: DataProto) -> Dict[str, float]:
         return {}
     trajectories = {}
     for index, traj in enumerate(nt["traj_uid"]):
+        if "handoff_is_answer" in nt and nt["handoff_is_answer"][index]:
+            continue
         record = trajectories.setdefault(traj, dict(router=0, worker=0, updates=0,
             breaks=0, recovered=0, pending=False, penalty=0.0))
         record["router" if str(nt["agent_id"][index]) == "Router Agent" else "worker"] += 1
@@ -167,6 +172,17 @@ def compute_candidate_credit_metrics(rollout: DataProto) -> Dict[str, float]:
     if totals["breaks"]:
         metrics["episode/candidate_recovery_rate"] = totals["recovered"] / totals["breaks"]
     return metrics
+
+
+def original_trajectory_indices(batch):
+    """One row per real rollout, excluding auxiliary answers and padding copies."""
+    nt = batch.non_tensor_batch
+    auxiliary = np.asarray(
+        nt.get("handoff_is_answer", np.zeros(len(nt["traj_uid"]), dtype=bool)), dtype=bool,
+    )
+    indices = np.flatnonzero(~auxiliary)
+    _, local_indices = np.unique(nt["traj_uid"][indices], return_index=True)
+    return indices[local_indices]
 
 
 def compute_data_metrics(batch: DataProto, unique_wg_ids: List[str], group_n: int, use_critic: bool = True) -> Dict[str, Any]:
@@ -267,7 +283,7 @@ def compute_data_metrics(batch: DataProto, unique_wg_ids: List[str], group_n: in
     uids = batch.non_tensor_batch['uid']
     task_pass = batch.non_tensor_batch['pass']
 
-    unique_traj_uid, unique_idx = np.unique(batch.non_tensor_batch['traj_uid'], return_index=True)
+    unique_idx = original_trajectory_indices(batch)
     unique_uids = uids[unique_idx]
     unique_task_pass = task_pass[unique_idx]
     episode_rewards = batch.non_tensor_batch["episode_rewards"][unique_idx]
@@ -286,7 +302,11 @@ def compute_data_metrics(batch: DataProto, unique_wg_ids: List[str], group_n: in
         "prompt_length/max": torch.max(prompt_length).detach().item(),
         "prompt_length/min": torch.min(prompt_length).detach().item(),
         "prompt_length/clip_ratio": torch.mean(torch.eq(prompt_length, max_prompt_length).float()).detach().item(),
-        # episode
+    })
+    if not len(unique_idx):
+        return metrics
+    metrics.update({
+        # Original MAS episodes only: auxiliary successes must not inflate pass@k.
         "episode/reward/mean": float(episode_rewards.mean()),
         "episode/reward/max": float(episode_rewards.max()),
         "episode/reward/min": float(episode_rewards.min()),

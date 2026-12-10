@@ -219,6 +219,10 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             "search_executable",
             np.zeros_like(batch.non_tensor_batch["is_action_valid"], dtype=bool),
         )
+        # Only this call's actual context addition, not the accumulated history.
+        batch.non_tensor_batch.setdefault(
+            "handoff_text", np.full(len(batch.non_tensor_batch["is_action_valid"]), "", dtype=object),
+        )
         super().save_to_buffer(name, batch)
 
     def initialize_context(self, env_obs):
@@ -372,6 +376,10 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
                     "" if response.strip() == self.candidate_answers[i].strip() else response
                     for i, response in enumerate(responses)
                 ]
+            batch.non_tensor_batch["handoff_text"] = np.array(
+                [text if usable_mask[i] else "" for i, text in enumerate(context_responses)],
+                dtype=object,
+            )
             self.team_context = update_team_context(
                 role, self.team_context, context_responses, usable_mask,
                 step=step,

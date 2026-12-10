@@ -177,6 +177,10 @@ class TrajectoryCollector:
 
                     effective_batch.append(data)
             
+        handoff = getattr(self, "_handoff", None)
+        if handoff is not None:
+            effective_batch = handoff.append_answers(effective_batch)
+
         # Convert trajectory data to DataProto format
         gen_batch_output = DataProto.from_single_dict(
             data=collate_fn(effective_batch)
@@ -426,6 +430,13 @@ class TrajectoryCollector:
         Returns:
             DataProto: Final collected trajectory data with metadata.
         """
+        self._handoff = None
+        settings = getattr(self.config.algorithm, "handoff", None)
+        if is_train and settings and settings.get("enabled", False):
+            from agent_system.multi_turn_rollout.handoff import HandoffRunner
+            round_id = getattr(self, "_handoff_round", 0)
+            self._handoff = HandoffRunner(self.config, self.multiagent_orchestra, round_id)
+            self._handoff_round = round_id + 1
         # Determine the effective rollout_n based on training/validation mode
         if is_train:
             effective_rollout_n = self.config.env.rollout.n
@@ -476,6 +487,8 @@ class TrajectoryCollector:
             tool_callings=totoal_tool_callings,
         )
         gen_batch_output.meta_info["unfiltered_sampling_metrics"] = sampling_metrics.compute()
+        if self._handoff is not None:
+            gen_batch_output.meta_info["handoff_metrics"] = self._handoff.metrics.compute()
         
         return gen_batch_output
 
@@ -543,6 +556,8 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
         # Dynamic sampling reuses this batch across rollout attempts.
         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs', None))
         self.multiagent_orchestra.reset()
+        # Keep the original task without subsequent Search history/candidates.
+        initial_obs = obs
         
         if effective_rollout_n > 0: # env grouping
             uid_batch = []
@@ -636,6 +651,21 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
                 agent_batch_list: list[dict] = to_list_of_dict(agent_batch)
                 for i in range(batch_size):
                     if agent_batch_list[i]['agent_active_mask']:
+                        row = agent_batch_list[i]
+                        if getattr(self, "_handoff", None) is not None and agent_id == "SEARCH":
+                            # Search observations belong to the turn that requested them,
+                            # not to a later role that merely saw the accumulated history.
+                            anchors = next_obs.get("anchor")
+                            observation = anchors[i] if anchors is not None else ""
+                            if (row.get("is_action_valid") and row.get("search_executable")
+                                    and infos[i].get("tool_calling") and isinstance(observation, str)
+                                    and "<information>" in observation):
+                                row["handoff_text"] = (
+                                    row.get("handoff_text", "") + "\nRetrieved evidence:\n" + observation
+                                )
+                                row["handoff_has_observation"] = True
+                            else:
+                                row["handoff_text"] = ""
                         total_batch_list[i].append(agent_batch_list[i])
                         total_infos[i].append(infos[i])
 
@@ -661,5 +691,8 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
                     episode_rewards=episode_rewards, 
                     episode_lengths=episode_lengths,
                     )
-        
+        handoff = getattr(self, "_handoff", None)
+        if handoff is not None:
+            handoff.run(gen_batch, initial_obs, total_batch_list, episode_rewards, actor_rollout_wg)
+
         return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
