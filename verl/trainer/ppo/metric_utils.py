@@ -131,6 +131,44 @@ def compute_rollout_termination_metrics(rollout: DataProto) -> Dict[str, float]:
     }
 
 
+def compute_candidate_credit_metrics(rollout: DataProto) -> Dict[str, float]:
+    """Count candidate events on chronological real calls, before training padding."""
+    nt = rollout.non_tensor_batch
+    if "candidate_broken" not in nt:
+        return {}
+    trajectories = {}
+    for index, traj in enumerate(nt["traj_uid"]):
+        record = trajectories.setdefault(traj, dict(router=0, worker=0, updates=0,
+            breaks=0, recovered=0, pending=False, penalty=0.0))
+        record["router" if str(nt["agent_id"][index]) == "Router Agent" else "worker"] += 1
+        record["updates"] += int(nt["candidate_updated"][index])
+        record["penalty"] += float(nt["candidate_penalty"][index])
+        if nt["candidate_broken"][index]:
+            record["breaks"] += 1
+            record["pending"] = True
+        elif nt["candidate_repaired"][index] and record["pending"]:
+            record["recovered"] += 1
+            record["pending"] = False
+    if not trajectories:
+        return {}
+    count = len(trajectories)
+    totals = {key: sum(record[key] for record in trajectories.values())
+              for key in ("router", "worker", "updates", "breaks", "recovered", "penalty")}
+    metrics = {
+        "episode/router_decision_count/mean": totals["router"] / count,
+        "episode/worker_call_count/mean": totals["worker"] / count,
+        "episode/candidate_update_count/mean": totals["updates"] / count,
+        "episode/candidate_break_count/mean": totals["breaks"] / count,
+        "episode/candidate_break_rate": sum(r["breaks"] > 0 for r in trajectories.values()) / count,
+        "episode/candidate_breaks": totals["breaks"],
+        "episode/candidate_recovered_breaks": totals["recovered"],
+        "episode/candidate_local_penalty/mean": totals["penalty"] / count,
+    }
+    if totals["breaks"]:
+        metrics["episode/candidate_recovery_rate"] = totals["recovered"] / totals["breaks"]
+    return metrics
+
+
 def compute_data_metrics(batch: DataProto, unique_wg_ids: List[str], group_n: int, use_critic: bool = True) -> Dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.

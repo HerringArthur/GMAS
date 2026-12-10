@@ -292,6 +292,10 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         router_batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys
         router_batch.non_tensor_batch["has_candidate"] = has_candidate.copy()
         router_batch.non_tensor_batch["last_role_id"] = last_role_ids.copy()
+        # Training-only snapshots. Correctness is scored after rollout, never
+        # exposed to agents or inserted into the shared collaboration context.
+        router_batch.non_tensor_batch["candidate_answer_before"] = np.array(self.candidate_answers, dtype=object)
+        router_batch.non_tensor_batch["candidate_answer_after"] = np.array(self.candidate_answers, dtype=object)
         router_context = [_router_context(text) for text in router_responses] if scene == "search" else router_responses
         self.team_context = update_team_context(
             self.ROUTER_AGENT, self.team_context,
@@ -332,6 +336,17 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys.copy()
             batch.non_tensor_batch["has_candidate"] = has_candidate.copy()
             batch.non_tensor_batch["last_role_id"] = last_role_ids.copy()
+            batch.non_tensor_batch["candidate_answer_before"] = np.array(self.candidate_answers, dtype=object)
+            update_answer = (
+                scene == "math" and role in ("SOLVE", "REVISE")
+            ) or (
+                scene == "search" and role == "ANSWER"
+            )
+            if update_answer:
+                # A blank output cannot erase a previously usable candidate.
+                batch.non_tensor_batch["is_action_valid"] &= np.array(
+                    [bool(response and response.strip()) for response in responses], dtype=bool,
+                )
             valid_mask = role_mask & batch.non_tensor_batch["is_action_valid"]
             # Macro state tracks only Workers whose output passed validation.
             # Invalid outputs leave the previous role intact, even when a
@@ -361,17 +376,13 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
                 role, self.team_context, context_responses, usable_mask,
                 step=step,
             )
-            update_answer = (
-                scene == "math" and role in ("SOLVE", "REVISE")
-            ) or (
-                scene == "search" and role == "ANSWER"
-            )
             if update_answer:
                 self.candidate_answers = update_text_action(self.candidate_answers, responses, valid_mask)
             if update_answer or is_search:
                 self.text_actions = update_text_action(self.text_actions, responses, usable_mask)
             if is_search:
                 self.return_reasons[usable_mask] = "search"
+            batch.non_tensor_batch["candidate_answer_after"] = np.array(self.candidate_answers, dtype=object)
             self.save_to_buffer(role, batch)
 
         for i in np.flatnonzero(pending_mask):

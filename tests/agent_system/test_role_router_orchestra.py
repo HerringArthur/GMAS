@@ -117,8 +117,12 @@ def load_collector_loop():
     method = next(node for node in collector.body if isinstance(node, ast.FunctionDef)
                   and node.name == "vanilla_multi_turn_loop")
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method], type_ignores=[])
+    from tests.agent_system.test_reward_shaping import shaping
+    from tests.agent_system.test_candidate_credit import credit
     scope = {
         "np": np, "uuid": uuid,
+        "read_candidate_credit_settings": shaping.read_candidate_credit_settings,
+        "annotate_candidate_credit": credit.annotate_candidate_credit,
         "update_text_action": update_text_action,
         "torch_to_numpy": lambda value, is_object=False: np.asarray(value, dtype=object if is_object else None),
         "to_list_of_dict": lambda batch: [
@@ -188,6 +192,29 @@ class RoleRouterTests(unittest.TestCase):
             self.groups, np.array(active), step,
         )
         return actions, list(buffer)
+
+    def test_each_call_snapshots_candidates_and_invalid_or_blank_output_cannot_erase_them(self):
+        for scene, writer, initial in (("math", "SOLVE", r"\boxed{42}"),
+                                       ("search", "ANSWER", "<answer>42</answer>")):
+            with self.subTest(scene=scene):
+                self.make_orchestra(roles=(writer, "VERIFY"), env_name=scene)
+                snapshots = []
+                for role, response, valid in ((writer, initial, True), ("VERIFY", "Check", True),
+                                               (writer, "wrong", False), (writer, "   ", True)):
+                    self.route([role])
+                    self.respond(role, [response], valid=[valid])
+                    _, buffer = self.run_round()
+                    snapshots.extend(entry["batch"].non_tensor_batch for entry in buffer)
+                self.assertEqual(self.orchestra.candidate_answers, [initial])
+                self.assertEqual(snapshots[0]["candidate_answer_after"][0], "")
+                self.assertEqual(snapshots[1]["candidate_answer_before"][0], "")
+                self.assertEqual(snapshots[1]["candidate_answer_after"][0], initial)
+                for snapshot in snapshots[2:]:
+                    self.assertEqual(snapshot["candidate_answer_before"][0], initial)
+                    self.assertEqual(snapshot["candidate_answer_after"][0], initial)
+                self.assertFalse(snapshots[-1]["is_action_valid"][0])
+                # Scoring metadata is produced only after rollout.
+                self.assertNotIn("candidate_score_after", snapshots[-1])
 
     def test_search_history_removes_query_echo_before_router_and_role_prompts(self):
         from agent_system.memory import SearchMemory

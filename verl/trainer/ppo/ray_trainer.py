@@ -50,6 +50,7 @@ from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_rollout_termination_metrics,
+    compute_candidate_credit_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
     process_validation_metrics,
@@ -1373,6 +1374,7 @@ class RayPPOTrainer:
                     metrics.update(batch.meta_info.pop("unfiltered_sampling_metrics", {}))
                     # Worker grouping and padding below destroy chronological call order.
                     metrics.update(compute_rollout_termination_metrics(batch))
+                    metrics.update(compute_candidate_credit_metrics(batch))
                     # Preserve real call identity through padding and reordering.
                     batch.non_tensor_batch["rollout_row_id"] = np.arange(len(batch), dtype=np.int64)
                     rollout_valid_action_mask = get_valid_action_mask(batch)

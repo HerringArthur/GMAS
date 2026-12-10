@@ -50,11 +50,11 @@ credit_mode=router_subagent
 # Role calls observed in only one rollout of a question fall back to the
 # question-level GRPO baseline instead of receiving zero credit.
 credit_singleton_fallback=True
-norm_adv_by_std_in_grpo=True
+norm_adv_by_std_in_grpo=False
 # Match the DrMAS default; when enabled, KL is a separate token-level penalty.
 use_kl_in_reward=False
-# DAPO dynamic sampling: resample groups whose rollouts all share one reward.
-filter_groups_enable=True
+# Keep equal-outcome groups: they still teach termination, cost and local-error avoidance.
+filter_groups_enable=False
 filter_groups_max_num_gen_batches=10
 
 ##################### Agent Configurations #####################
@@ -73,7 +73,7 @@ max_loop_num=4 # Router/role collaboration rounds per environment step.
 # recovered by the round budget, and a redundant verify() costs nothing.
 # Set both to 0 to use only the Router outcome reward (+1 for correct, -0.2 otherwise).
 reward_wrong_answer_penalty=0.2 # Once per trajectory whose submitted answer does not score 1.
-reward_decision_cost=0.05 # Per Router decision; the 4-decision budget costs at most 0.2.
+reward_decision_cost=0.02 # Per Router decision over the episode (up to 4 steps x 4 rounds).
 reward_truncation_penalty=0.2 # Once per trajectory that never calls finish().
 
 # Per-agent overrides, ordered as Router, SEARCH, VERIFY, ANSWER.

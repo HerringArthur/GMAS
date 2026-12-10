@@ -154,7 +154,7 @@ def load_driver():
             'apply_kl_penalty', 'compute_advantage',
         },
         'verl/trainer/ppo/core_algos.py': {'compute_grpo_outcome_advantage'},
-        'verl/trainer/ppo/metric_utils.py': {'compute_rollout_termination_metrics'},
+        'verl/trainer/ppo/metric_utils.py': {'compute_rollout_termination_metrics', 'compute_candidate_credit_metrics'},
         'agent_system/agent/utils.py': {'normalize_agent_id'},
     }
     nodes = [ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)]

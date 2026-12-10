@@ -18,10 +18,19 @@ env:
   env_name: math
   history_length: 2 # Search environments supply tool history through env_obs.
   reward_shaping:
-    decision_cost: 0.0 # Priced per Router decision; 0 disables termination shaping.
-    truncation_penalty: 0.0 # Applied once when a trajectory ends without an explicit finish().
+    wrong_answer_penalty: 0.2
+    decision_cost: 0.02 # Counts Router decisions over the entire trajectory.
+    truncation_penalty: 0.2
+    candidate_credit:
+      enabled: true
+      break_penalty: 0.3
+      wrong_candidate_penalty: 0.0
 
 algorithm:
   adv_estimator: grpo
   group_by_agent_id: false
   credit_mode: router_subagent
+  credit_singleton_fallback: true
+  norm_adv_by_std_in_grpo: false # Mean-only credit: local penalties keep their configured scale.
+  filter_groups:
+    enable: false # Equal terminal outcomes can still differ in costs and local errors.

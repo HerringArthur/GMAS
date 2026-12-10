@@ -251,19 +251,38 @@ def build_router_subagent_group_index(
 def attach_training_rewards_to_group_index(
     group_index: Dict[str, Any],
     row_rewards: Sequence[Any],
+    row_raw_rewards: Sequence[Any],
+    row_router_rewards: Sequence[Any],
 ) -> Dict[str, Any]:
     """Attach each real call's adjusted reward, counting padding copies once.
 
     ``row_rewards`` contains the sum of each row's ``token_level_scores``:
-    task reward with any format penalty already applied. Copies of the same
+    task reward with local penalties already applied. Copies of the same
     response share one reward lookup; different calls in a trajectory retain
     their individual rewards. KL is handled separately by the trainer.
     """
-    if len(row_rewards) != len(group_index["rollout_row_ids"]):
+    if not (len(row_rewards) == len(row_raw_rewards) == len(row_router_rewards)
+            == len(group_index["rollout_row_ids"])):
         raise ValueError(
-            "row_rewards and rollout_row_ids must have equal lengths, "
-            f"got {len(row_rewards)} and {len(group_index['rollout_row_ids'])}."
+            "Row scores, raw outcomes, Router episode rewards and row IDs must have equal lengths."
         )
+
+    # Every row carries both trajectory-level bases, including trajectories
+    # that never reached a Worker. Never infer a base from a locally penalised
+    # response or from whichever role happens to be traversed first.
+    question_raw_rewards = {}
+    question_router_rewards = {}
+    for mapping in (group_index["row_to_subagent_unit"], group_index["row_to_router_unit"]):
+        for row_index, (group_key, unit_key) in mapping.items():
+            trajectory_key = (group_key[0], unit_key[0])
+            for table, values in ((question_raw_rewards, row_raw_rewards),
+                                  (question_router_rewards, row_router_rewards)):
+                value = float(values[row_index])
+                if not math.isfinite(value):
+                    raise ValueError("Trajectory base rewards must be finite.")
+                if trajectory_key in table and table[trajectory_key] != value:
+                    raise ValueError(f"Conflicting trajectory base rewards for {trajectory_key!r}.")
+                table[trajectory_key] = value
 
     subagent_unit_rewards: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
     for group_key, response_units in group_index["subagent_groups"].items():
@@ -279,32 +298,24 @@ def attach_training_rewards_to_group_index(
         **group_index,
         "subagent_unit_rewards": subagent_unit_rewards,
         "router_unit_rewards": router_unit_rewards,
+        "question_raw_rewards": question_raw_rewards,
+        "question_router_rewards": question_router_rewards,
     }
 
 
 def _question_reward_stats(
     group_index: Dict[str, Any],
-    unit_rewards: Dict[Tuple[Any, ...], Any],
     groups_key: str = "subagent_groups",
 ) -> Dict[Any, Tuple[float, float]]:
-    """Per-question reward mean and population std over distinct trajectories.
-
-    Works for both group tables: role groups are keyed by ``(uid, role)`` with
-    units ``(traj_uid, rollout_row_id)``, router groups by macro state
-    with units ``(traj_uid, env_step, rollout_row_id)``. In both cases the unit
-    key starts with ``traj_uid`` and every unit of one trajectory carries the
-    same episode reward, so the first unit seen per ``(uid, traj_uid)`` is
-    enough to count that trajectory once.
-    """
-    rewards_by_uid: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
-    for group_key, units in group_index[groups_key].items():
-        uid = group_key[0]
-        for unit_key in units:
-            rewards_by_uid[uid].setdefault(unit_key[0], unit_rewards[(group_key, unit_key)])
+    """Use explicit episode bases, once per trajectory and before local penalties."""
+    key = "question_raw_rewards" if groups_key == "subagent_groups" else "question_router_rewards"
+    rewards_by_uid = defaultdict(list)
+    for (uid, _traj_uid), value in group_index[key].items():
+        rewards_by_uid[uid].append(value)
 
     stats: Dict[Any, Tuple[float, float]] = {}
-    for uid, rewards in rewards_by_uid.items():
-        values = list(rewards.values())
+    for uid, values in rewards_by_uid.items():
+        values = sorted(values)  # Stable statistics even after batch reordering.
         mean = sum(values) / len(values)
         variance = sum((value - mean) ** 2 for value in values) / len(values)
         stats[uid] = (mean, math.sqrt(variance))
@@ -321,16 +332,13 @@ def compute_subagent_credit(
     group. Padding copies count once. Each response receives its own reward
     minus that mean; this function does not broadcast credit to tokens.
 
-    With ``singleton_fallback``, a role that only one response in a question
-    called cannot be compared against its own group: the group mean is that
-    response, so its credit would be exactly zero and the call would never
-    learn. Those groups instead use the question-level mean and std over
-    distinct trajectories, which is the baseline standard GRPO would give that
-    response. The std is carried out so normalization can use it.
+    With ``singleton_fallback``, a group containing one distinct trajectory
+    uses the question-level raw-outcome baseline, even with repeated calls.
+    Local penalties stay in each response's numerator, never in this fallback.
     """
     unit_rewards = group_index["subagent_unit_rewards"]
     question_stats = (
-        _question_reward_stats(group_index, unit_rewards) if singleton_fallback else {}
+        _question_reward_stats(group_index) if singleton_fallback else {}
     )
     unit_credits: Dict[Tuple[Tuple[Any, ...], Any], Any] = {}
     group_baselines: Dict[Tuple[Any, ...], Any] = {}
@@ -339,7 +347,7 @@ def compute_subagent_credit(
 
     for group_key, response_units in group_index["subagent_groups"].items():
         rewards = [unit_rewards[(group_key, response_key)] for response_key in response_units]
-        if singleton_fallback and len(response_units) == 1:
+        if singleton_fallback and len({key[0] for key in response_units}) == 1:
             baseline, std = question_stats[group_key[0]]
             std_overrides[group_key] = std
         else:
@@ -382,7 +390,7 @@ def compute_router_credit(
     """
     unit_rewards = group_index["router_unit_rewards"]
     question_stats = (
-        _question_reward_stats(group_index, unit_rewards, groups_key="router_groups")
+        _question_reward_stats(group_index, groups_key="router_groups")
         if singleton_fallback else {}
     )
     unit_credits: Dict[Tuple[Any, ...], Any] = {}
@@ -541,6 +549,8 @@ def build_router_subagent_group_index_from_batch(
         "env_step",
         "is_action_valid",
         "rollout_row_id",
+        "episode_rewards_raw",
+        "router_episode_rewards",
     )
     missing_fields = [field for field in required_fields if field not in data.non_tensor_batch]
     if missing_fields:
@@ -564,7 +574,11 @@ def build_router_subagent_group_index_from_batch(
     # Format penalties are already in token_level_scores. token_level_rewards
     # can also contain KL, which this credit mode adds separately in the trainer.
     row_rewards = data.batch["token_level_scores"].sum(dim=-1).detach().cpu().tolist()
-    return attach_training_rewards_to_group_index(group_index, row_rewards)
+    return attach_training_rewards_to_group_index(
+        group_index, row_rewards,
+        non_tensor_batch["episode_rewards_raw"],
+        non_tensor_batch["router_episode_rewards"],
+    )
 
 
 def summarize_group_size(group_size: list):

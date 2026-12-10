@@ -24,12 +24,14 @@ from transformers import PreTrainedTokenizer
 import uuid
 from agent_system.multi_turn_rollout.utils import to_list_of_dict, torch_to_numpy, filter_group_data, preprocess_batch
 from agent_system.multi_turn_rollout.reward_shaping import (
+    read_candidate_credit_settings,
     read_shaping_settings,
     router_decision_counts,
     shape_episode_rewards,
     shaped_reward_for_row,
     truncation_flags,
 )
+from agent_system.multi_turn_rollout.candidate_credit import annotate_candidate_credit
 from agent_system.multi_turn_rollout.sampling_metrics import UnfilteredSamplingMetrics
 from agent_system.environments import EnvironmentManagerBase
 from agent_system.agent import BaseOrchestra
@@ -129,10 +131,8 @@ class TrajectoryCollector:
         # for key, value in success.items():
         #     success_rate[key] = np.mean(value)
 
-        # Termination shaping is applied once, here, after group filtering and
-        # success evaluation have consumed the unshaped rewards. The shaped
-        # scalar is written to the Router rows only; role rows keep the raw EM
-        # so SubAgent credit stays a pure answer-quality comparison.
+        # Keep terminal outcomes and trajectory-level Router costs separate
+        # from local penalties so fallback credit never depends on row order.
         decision_cost, truncation_penalty, wrong_answer_penalty = read_shaping_settings(self.config)
         # Router and role rows start from the same {0, 1} environment score.
         # Every extra term -- wrong-answer penalty, per-decision cost,
@@ -154,13 +154,17 @@ class TrajectoryCollector:
             for data in total_batch_list[bs]:
                 assert traj_uid[bs] == data['traj_uid'], "data is not from the same trajectory"
                 if data['active_masks']:
-                    # episode_rewards — shaping is a termination signal for the
-                    # Router only; role rows keep the raw EM so SubAgent credit
-                    # stays a pure answer-quality comparison.
                     data['episode_rewards'] = shaped_reward_for_row(
                         data.get("agent_id", ""), shaped_rewards[bs], float(episode_rewards[bs])
                     )
+                    # Candidate attribution is Worker-only. Format penalties
+                    # are still applied exactly once later by the trainer.
+                    if str(data.get("agent_id", "")) != "Router Agent":
+                        data['episode_rewards'] -= float(data.get('candidate_penalty', 0.0))
                     data['episode_rewards_raw'] = float(episode_rewards[bs])
+                    # Explicit trajectory bases survive local penalties and
+                    # reordering; singleton credit must not read an arbitrary row score.
+                    data['router_episode_rewards'] = float(shaped_rewards[bs])
                     # episode_lengths
                     data['episode_lengths'] = episode_lengths[bs]
                     # tool_callings
@@ -559,6 +563,7 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
         tool_callings = np.zeros(batch_size, dtype=np.float32)
         router_orchestra = self.config.agent.orchestra_type == "router"
         max_rounds = self.config.agent.orchestra.router.max_loop_num if router_orchestra else 1
+        candidate_enabled, break_penalty, wrong_candidate_penalty = read_candidate_credit_settings(self.config)
         # Trajectory collection loop
         for _step in range(self.config.env.max_steps):
             active_masks = np.logical_not(is_done)
@@ -644,6 +649,12 @@ class MultiAgentTrajectoryCollector(TrajectoryCollector):
             if is_done.all():
                 break
         
+        if candidate_enabled:
+            annotate_candidate_credit(
+                total_batch_list, gen_batch.non_tensor_batch.get('env_kwargs'), episode_rewards,
+                self.config.env.env_name, break_penalty, wrong_candidate_penalty,
+            )
+
         success: Dict[str, np.ndarray] = envs.success_evaluator(
                     total_infos=total_infos,
                     total_batch_list=total_batch_list,

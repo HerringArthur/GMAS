@@ -13,26 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Trajectory-level reward shaping for the Router orchestra.
+"""Router episode costs and configuration for offline candidate attribution.
 
-The search environment scores only the submitted answer and returns zero for
-every intermediate step.  Two incentives follow from that and neither is
-intended: a candidate submitted through ``finish()`` is worth exactly as much
-as the same candidate recovered by the collaboration budget, so looping weakly
-dominates stopping; and a Router decision costs nothing, so redundant
-``verify`` calls are free even though they consume the round budget and add no
-evidence.
-
-Both terms are computed here as trajectory-level scalars.  The caller applies
-the shaped reward to the Router rows only and keeps the raw reward on role
-rows, so SubAgent credit remains a pure answer-quality comparison while the
-Router alone carries the termination signal.
-
-Nothing is applied unless a caller passes a nonzero cost, so scenes that never
-set ``return_reason`` (Math, sequential orchestras) keep their exact behaviour.
+Router outcomes include wrong-answer, decision-count and final termination
+costs. Workers start from the raw terminal outcome and receive their own local
+candidate penalties in the collector. Format penalties are applied once by the
+trainer. Missing settings leave shaping disabled for other orchestras.
 """
 
-from typing import Any, List, Optional, Sequence
+from typing import Any, Optional, Sequence
+import math
 
 import numpy as np
 
@@ -96,8 +86,7 @@ def shape_episode_rewards(
     """Subtract the shaping terms from each trajectory's total reward.
 
     ``wrong_answer_penalty`` charges a trajectory whose final answer did not
-    score 1, so an incorrect submission is worse than an unanswered one only
-    through this explicit term rather than through a transformed base reward.
+    score 1, including trajectories that never submitted an answer.
     ``decision_cost`` prices every Router decision, which makes a redundant
     ``verify`` loop cost something and makes an early submission cheaper than
     one that burns the round budget.  ``truncation_penalty`` applies once to a
@@ -130,8 +119,8 @@ def shaped_reward_for_row(agent_id: Any, shaped_reward: float, raw_reward: float
     """Return the reward a response row should carry.
 
     The termination shaping is a Router-only signal: Router rows receive the
-    shaped value, every role row keeps the raw reward so SubAgent credit stays
-    a pure answer-quality comparison.
+    shaped value; Worker rows start from the raw reward before their own local
+    penalties are subtracted by the caller.
     """
     return float(shaped_reward) if str(agent_id) == ROUTER_AGENT else float(raw_reward)
 
@@ -151,7 +140,7 @@ def _read(node: Any, key: str, default: Any = None) -> Any:
 def read_shaping_settings(config: Any) -> tuple:
     """Return ``(decision_cost, truncation_penalty, wrong_answer_penalty)``.
 
-    Both terms are read from ``env.reward_shaping``. Missing keys default to
+    All three terms are read from ``env.reward_shaping``. Missing keys default to
     zero so an unconfigured run is unchanged.
     """
     shaping = _read(_read(config, "env"), "reward_shaping")
@@ -162,3 +151,20 @@ def read_shaping_settings(config: Any) -> tuple:
         float(_read(shaping, "truncation_penalty", 0.0) or 0.0),
         float(_read(shaping, "wrong_answer_penalty", 0.0) or 0.0),
     )
+
+
+def read_candidate_credit_settings(config: Any) -> tuple:
+    """Read the explicit opt-in for offline candidate scoring and Worker penalties."""
+    shaping = _read(_read(config, "env"), "reward_shaping")
+    settings = _read(shaping, "candidate_credit")
+    enabled = bool(_read(settings, "enabled", False))
+    broken = float(_read(settings, "break_penalty", 0.3))
+    wrong = float(_read(settings, "wrong_candidate_penalty", 0.0))
+    if any(not math.isfinite(value) or value < 0 for value in (broken, wrong)):
+        raise ValueError("Candidate penalties must be finite and nonnegative.")
+    if enabled:
+        if _read(_read(config, "agent"), "orchestra_type") != "router":
+            raise ValueError("Candidate credit requires the Router orchestra.")
+        if _read(_read(config, "env"), "env_name") not in ("search", "math"):
+            raise ValueError("Candidate credit supports Search and Math only.")
+    return enabled, broken, wrong

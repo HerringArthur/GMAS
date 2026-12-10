@@ -43,7 +43,7 @@ algorithm=grpo
 group_size=8
 group_by_agent_id=False # Custom credit groups roles by task/role and Router choices by task/macro-state.
 credit_mode=router_subagent
-norm_adv_by_std_in_grpo=True
+norm_adv_by_std_in_grpo=False
 # Match the DrMAS default; when enabled, KL is a separate token-level penalty.
 use_kl_in_reward=False
 

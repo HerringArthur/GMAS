@@ -54,6 +54,7 @@ ROW_IDS = count()
 def row(role, trajectory, reward, *, uid="Q1", prefix=(), selected="", step=1, valid=True,
         has_candidate=False, last_role=None):
     return dict(agent_id=role, uid=uid, traj_uid=trajectory, episode_rewards=reward,
+                episode_rewards_raw=reward, router_episode_rewards=reward,
                 parent_prefix_key=prefix, selected_role=selected, env_step=step, is_action_valid=valid,
                 has_candidate=has_candidate,
                 last_role_id=last_role if last_role is not None else (prefix[-1] if prefix else "INIT"),
@@ -79,6 +80,57 @@ def statistics(rows, normalize=False, rewards=None, singleton_fallback=False):
 
 
 class RoleCreditTests(unittest.TestCase):
+    def test_singleton_fallback_uses_episode_bases_not_first_local_score(self):
+        for role in ("SEARCH", "Router Agent"):
+            with self.subTest(role=role):
+                rows = [row(role, "T1", 1, step=1),
+                        row(role, "T1", 1, step=1, valid=False),
+                        row(role, "T2", 0, step=2),
+                        row("VERIFY", "T1", 1)]
+                # Router and Worker fallbacks deliberately use different bases.
+                for item in rows:
+                    item["router_episode_rewards"] = 0.8 if item["traj_uid"] == "T1" else -0.3
+                adjusted = [0.8, 0.7, -0.3, 1.0] if role == "Router Agent" else [1, 0.9, 0, 1]
+                expected = 0.25 if role == "Router Agent" else 0.5
+                for order in ([0, 1, 2, 3], [1, 0, 2, 3], [3, 2, 1, 0, 1]):
+                    _, credit, _ = statistics([rows[i] for i in order],
+                                              rewards=[adjusted[i] for i in order],
+                                              singleton_fallback=True)
+                    if role == "Router Agent":
+                        self.assertAlmostEqual(credit["router_group_baselines"][("Q1", 1, False, "INIT")], expected)
+                    self.assertEqual(credit["subagent_group_baselines"][("Q1", "VERIFY")], 0.5)
+
+    def test_repeated_worker_calls_in_one_trajectory_use_question_fallback(self):
+        rows = [row("VERIFY", "T1", 1), row("VERIFY", "T1", 1),
+                row("ANSWER", "T2", 0)]
+        _, credit, normalized = statistics(rows, rewards=[1, 0.7, 0], singleton_fallback=True)
+        self.assertEqual(credit["subagent_group_baselines"][("Q1", "VERIFY")], 0.5)
+        np.testing.assert_allclose(list(normalized["subagent_row_advantages"].values()), [0.5, 0.2, -0.5])
+
+    def test_worker_question_baseline_includes_trajectory_with_no_worker(self):
+        rows = [row("VERIFY", "T1", 1), row("Router Agent", "T2", 0, valid=False)]
+        _, credit, _ = statistics(rows, singleton_fallback=True)
+        self.assertEqual(credit["subagent_group_baselines"][("Q1", "VERIFY")], 0.5)
+
+    def test_mean_only_credit_keeps_local_penalties_bounded_at_zero_between_trajectory_std(self):
+        rows = [row("Router Agent", t, 1, valid=valid)
+                for t in ("T1", "T2") for valid in (True, False)]
+        _, credit, normalized = statistics(rows, rewards=[0.9, 0.8, 0.9, 0.8],
+                                           singleton_fallback=True)
+        self.assertEqual(credit["router_group_stds"][("Q1", 1, False, "INIT")], 0)
+        np.testing.assert_allclose(list(normalized["router_row_advantages"].values()),
+                                   [0.05, -0.05, 0.05, -0.05])
+
+    def test_failed_trajectory_scores_stay_nonpositive_but_relative_advantages_can_be_positive(self):
+        rows = [row("ANSWER", "T1", 0), row("ANSWER", "T2", 0)]
+        _, _, normalized = statistics(rows, rewards=[0, -0.3], singleton_fallback=True)
+        np.testing.assert_allclose(list(normalized["subagent_row_advantages"].values()), [0.15, -0.15])
+
+    def test_conflicting_episode_bases_are_rejected_instead_of_using_first_row(self):
+        rows = [row("ANSWER", "T1", 1), row("VERIFY", "T1", 0)]
+        with self.assertRaisesRegex(ValueError, "Conflicting trajectory base"):
+            statistics(rows, singleton_fallback=True)
+
     def test_role_statistics_weight_each_real_call_equally_and_ignore_padding(self):
         rows = [
             row("SOLVE", "T1", 1),
@@ -413,7 +465,8 @@ class RoleCreditTests(unittest.TestCase):
         rows = []
         for trajectory, reward in zip(trajectories, rewards):
             for item in trajectory:
-                rows.append({**item, "episode_rewards": reward, "row_id": len(rows),
+                rows.append({**item, "episode_rewards": reward, "episode_rewards_raw": reward,
+                             "router_episode_rewards": reward, "row_id": len(rows),
                              "rollout_row_id": len(rows)})
         self.assertEqual(rows[4]["parent_prefix_key"], ("SOLVE", "VERIFY"))
         self.assertEqual(orchestra.role_paths, [("SOLVE", "VERIFY", "SOLVE"), ("SOLVE",)])
