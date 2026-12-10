@@ -45,7 +45,7 @@ fi
 ###################### Algorithm Configurations #################
 algorithm=grpo
 group_size=8
-group_by_agent_id=False # Custom credit groups roles by task/role and Router choices by task/prefix.
+group_by_agent_id=False # Custom credit groups roles by task/role and Router choices by task/macro-state.
 credit_mode=router_subagent
 # Role calls observed in only one rollout of a question fall back to the
 # question-level GRPO baseline instead of receiving zero credit.

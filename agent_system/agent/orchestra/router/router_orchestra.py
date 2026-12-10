@@ -40,7 +40,9 @@ Agent contract:
   Role agents supply an empty ``selected_role`` field.
   Display-only filtering removes routing and search echoes; agent metadata
   remains the authority for execution and validity.
-  Orchestra attaches ``parent_prefix_key`` to each batch for Router credit.
+  Orchestra snapshots ``has_candidate`` and ``last_role_id`` before each Router
+  call for macro-state credit grouping; ``parent_prefix_key`` retains the path
+  for diagnostics.
   Role credit uses the task and role identity, independently of this prefix.
   Valid role responses and executable SEARCH queries update team_context. Only
   SOLVE/REVISE in math and SEARCH/ANSWER in search update text_actions. Answer
@@ -197,6 +199,7 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         self.candidate_answers = None
         self.return_reasons = None
         self.role_paths = None
+        self.last_role_ids = None
         self.latest_verification = None
 
     def reset(self):
@@ -206,6 +209,7 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         self.candidate_answers = None
         self.return_reasons = None
         self.role_paths = None
+        self.last_role_ids = None
         self.latest_verification = None
 
     def save_to_buffer(self, name: str, batch: DataProto):
@@ -226,6 +230,8 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             self.candidate_answers = [""] * len(text_actions)
         if self.role_paths is None:
             self.role_paths = [()] * len(text_actions)
+        if self.last_role_ids is None:
+            self.last_role_ids = np.full(len(text_actions), "INIT", dtype=object)
         if self.latest_verification is None:
             self.latest_verification = [None] * len(text_actions)
         self.text_actions = text_actions
@@ -259,6 +265,11 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
                 self.team_context[i] = [run for run in self.team_context[i] if run.strip()]
 
         # 1. Route each pending sample once, using work from preceding calls.
+        # Snapshot before dispatch: answer updates and role execution below must
+        # not change the state associated with this Router decision. Role rows
+        # carry the same columns so the collector can concatenate all calls.
+        has_candidate = np.array([bool(answer) for answer in self.candidate_answers], dtype=bool)
+        last_role_ids = self.last_role_ids.copy()
         prompt_context = ["".join(runs) for runs in self.team_context]
         actor_rollout_wg = actor_rollout_wgs[self.agents_to_wg_mapping[self.ROUTER_AGENT]]
         router_batch, router_responses = self.agents[self.ROUTER_AGENT].call(
@@ -279,6 +290,8 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         router_batch.non_tensor_batch["is_action_valid"] = route_mask
         parent_prefix_keys = np.fromiter(self.role_paths, dtype=object, count=len(self.role_paths))
         router_batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys
+        router_batch.non_tensor_batch["has_candidate"] = has_candidate.copy()
+        router_batch.non_tensor_batch["last_role_id"] = last_role_ids.copy()
         router_context = [_router_context(text) for text in router_responses] if scene == "search" else router_responses
         self.team_context = update_team_context(
             self.ROUTER_AGENT, self.team_context,
@@ -317,7 +330,13 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             for i in np.flatnonzero(role_mask):
                 self.role_paths[i] += (role,)
             batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys.copy()
+            batch.non_tensor_batch["has_candidate"] = has_candidate.copy()
+            batch.non_tensor_batch["last_role_id"] = last_role_ids.copy()
             valid_mask = role_mask & batch.non_tensor_batch["is_action_valid"]
+            # Macro state tracks only Workers whose output passed validation.
+            # Invalid outputs leave the previous role intact, even when a
+            # SEARCH response contains an independently executable query.
+            self.last_role_ids[valid_mask] = role
             if scene == "search" and role == "VERIFY":
                 for i in np.flatnonzero(valid_mask):
                     review = verification_state(responses[i], self.candidate_answers[i], step)

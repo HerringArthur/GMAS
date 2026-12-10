@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def load_credit():
     names = {
-        "to_hashable", "_normalize_group_scalar", "_normalize_prefix_key",
+        "to_hashable", "_normalize_group_scalar",
         "build_router_subagent_group_index", "attach_training_rewards_to_group_index",
         "compute_subagent_credit", "compute_router_credit", "compute_router_subagent_credit",
         "_question_reward_stats",
@@ -51,9 +51,12 @@ core, compute_advantage = load_credit()
 ROW_IDS = count()
 
 
-def row(role, trajectory, reward, *, uid="Q1", prefix=(), selected="", step=1, valid=True):
+def row(role, trajectory, reward, *, uid="Q1", prefix=(), selected="", step=1, valid=True,
+        has_candidate=False, last_role=None):
     return dict(agent_id=role, uid=uid, traj_uid=trajectory, episode_rewards=reward,
                 parent_prefix_key=prefix, selected_role=selected, env_step=step, is_action_valid=valid,
+                has_candidate=has_candidate,
+                last_role_id=last_role if last_role is not None else (prefix[-1] if prefix else "INIT"),
                 rollout_row_id=next(ROW_IDS))
 
 
@@ -178,7 +181,7 @@ class RoleCreditTests(unittest.TestCase):
             row("Router Agent", "T4", 0, prefix=("SOLVE",), selected="REVISE"),
         ]
         groups, credits, normalized = statistics(rows + [rows[0], rows[0]], normalize=True)
-        key = ("Q1", ("SOLVE",))
+        key = ("Q1", 1, False, "SOLVE")
         self.assertEqual(len(groups["router_groups"][key]), 4)
         self.assertEqual(credits["router_group_baselines"][key], 0.25)
         self.assertEqual(credits["router_action_statistics"][key]["VERIFY"],
@@ -189,16 +192,47 @@ class RoleCreditTests(unittest.TestCase):
         self.assertAlmostEqual(normalized["router_group_stds"][key], std)
         self.assertAlmostEqual(normalized["router_row_advantages"][1], -0.25 / (std + 1e-6))
 
-    def test_router_groups_use_task_and_prefix_but_not_environment_step(self):
+    def test_macro_state_merges_different_paths_and_splits_each_state_field(self):
         rows = [
             row("Router Agent", "T1", 1, prefix=("SEARCH",), selected="ANSWER", step=2),
-            row("Router Agent", "T2", 0, prefix=["SEARCH"], selected="VERIFY", step=3),
-            row("Router Agent", "T1", 1, prefix=("SEARCH", "ANSWER"), selected="FINISH", step=2),
-            row("Router Agent", "T3", 0, uid="Q2", prefix=("SEARCH",), selected="ANSWER", step=2),
+            row("Router Agent", "T2", 0, prefix=["VERIFY", "SEARCH"], selected="VERIFY", step=2),
+            row("Router Agent", "T3", 0, prefix=("SEARCH",), step=3),
+            row("Router Agent", "T4", 0, prefix=("SEARCH",), step=2, has_candidate=True),
+            row("Router Agent", "T5", 0, prefix=("VERIFY",), step=2),
+            row("Router Agent", "T6", 0, uid="Q2", prefix=("SEARCH",), step=2),
         ]
-        groups, credits, _ = statistics(rows)
-        self.assertEqual(len(groups["router_groups"]), 3)
-        self.assertEqual(credits["router_row_credits"], {0: 0.5, 1: -0.5, 2: 0.0, 3: 0.0})
+        groups, credits, normalized = statistics(rows, normalize=True, singleton_fallback=True)
+        self.assertEqual(set(groups["router_groups"]), {
+            ("Q1", 2, False, "SEARCH"), ("Q1", 3, False, "SEARCH"),
+            ("Q1", 2, True, "SEARCH"), ("Q1", 2, False, "VERIFY"),
+            ("Q2", 2, False, "SEARCH"),
+        })
+        key = ("Q1", 2, False, "SEARCH")
+        self.assertEqual(len(groups["router_groups"][key]), 2)
+        self.assertNotIn(key, credits["router_std_overrides"])
+        self.assertEqual(credits["router_row_credits"][0], 0.5)
+        self.assertEqual(credits["router_row_credits"][1], -0.5)
+        self.assertAlmostEqual(normalized["router_row_advantages"][0], 0.5 / (0.5 + 1e-6))
+
+    def test_macro_state_metadata_is_required_but_prefix_is_not(self):
+        rows = [row("Router Agent", "T1", 1), row("Router Agent", "T2", 0)]
+        for item in rows:
+            del item["parent_prefix_key"]
+        _, credits, _ = statistics(rows)
+        self.assertEqual(credits["router_row_credits"], {0: 0.5, 1: -0.5})
+        for field in ("has_candidate", "last_role_id"):
+            with self.subTest(field=field):
+                missing = [{key: value for key, value in item.items() if key != field} for item in rows]
+                with self.assertRaisesRegex(KeyError, field):
+                    statistics(missing)
+
+    def test_equal_rewards_in_macro_group_still_produce_zero_advantages(self):
+        for reward in (0, 1):
+            rows = [row("Router Agent", f"T{i}", reward, prefix=("SEARCH",) * (i + 1))
+                    for i in range(8)]
+            groups, _, normalized = statistics(rows, normalize=True, singleton_fallback=True)
+            self.assertEqual(len(groups["router_groups"]), 1)
+            self.assertEqual(list(normalized["router_row_advantages"].values()), [0.0] * 8)
 
     def test_finish_and_real_cross_step_retry_are_distinct_from_padding(self):
         rows = [
@@ -208,14 +242,15 @@ class RoleCreditTests(unittest.TestCase):
             row("Router Agent", "invalid", 0, selected="", valid=False),
         ]
         groups, credits, _ = statistics(rows + [rows[0]])
-        self.assertEqual(len(groups["router_groups"][("Q1", ())]), 4)
+        self.assertEqual(len(groups["router_groups"][("Q1", 1, False, "INIT")]), 3)
+        self.assertEqual(len(groups["router_groups"][("Q1", 2, False, "INIT")]), 1)
         self.assertEqual(groups["invalid_router_rows"], [3])
-        self.assertEqual(credits["router_row_credits"][3], -0.5)
-        stats = credits["router_action_statistics"][("Q1", ())]
+        self.assertAlmostEqual(credits["router_row_credits"][3], -1 / 3)
+        stats = credits["router_action_statistics"][("Q1", 1, False, "INIT")]
         self.assertEqual(stats["FINISH"]["count"], 2)
         self.assertEqual(stats["__INVALID__"]["count"], 1)
-        self.assertEqual(credits["router_row_credits"][1], 0.5)
-        self.assertEqual(credits["router_row_credits"][0], 0.5)
+        self.assertEqual(credits["router_row_credits"][1], 0.0)
+        self.assertAlmostEqual(credits["router_row_credits"][0], 2 / 3)
         self.assertEqual(credits["router_row_credits"][0], credits["router_row_credits"][4])
 
     def test_invalid_retries_and_valid_route_in_same_step_are_distinct_calls(self):
@@ -225,18 +260,52 @@ class RoleCreditTests(unittest.TestCase):
             row("Router Agent", "T1", 1, selected="SEARCH"),
             row("Router Agent", "T2", 0, selected="ANSWER"),
         ]
-        groups, credits, _ = statistics(rows + [rows[0], rows[2]], rewards=[0.9, 0.9, 1.0, 0.0, 0.9, 1.0])
-        key = ("Q1", ())
+        groups, credits, normalized = statistics(
+            rows + [rows[0], rows[2]], normalize=True, rewards=[0.9, 0.9, 1.0, 0.0, 0.9, 1.0],
+        )
+        key = ("Q1", 1, False, "INIT")
         self.assertEqual(len(groups["router_groups"][key]), 4)
         stats = credits["router_action_statistics"][key]
         self.assertEqual(stats["__INVALID__"]["count"], 2)
         self.assertAlmostEqual(stats["__INVALID__"]["mean_reward"], 0.9)
         self.assertEqual(stats["SEARCH"]["count"], 1)
-        self.assertAlmostEqual(credits["router_group_baselines"][key], 0.7)
+        # T1's three distinct calls average to 14/15; T2 contributes one zero.
+        # Padding does not affect either trajectory mean, and each trajectory
+        # contributes half the baseline and variance regardless of call count.
+        baseline = 7 / 15
+        expected = np.array([0.9, 0.9, 1.0, 0.0, 0.9, 1.0]) - baseline
+        self.assertAlmostEqual(credits["router_group_baselines"][key], baseline)
+        self.assertAlmostEqual(normalized["router_group_stds"][key], baseline)
         np.testing.assert_allclose([credits["router_row_credits"][i] for i in range(6)],
-                                   [0.2, 0.2, 0.3, -0.7, 0.2, 0.3])
+                                   expected)
+        np.testing.assert_allclose([normalized["router_row_advantages"][i] for i in range(6)],
+                                   expected / (baseline + 1e-6))
         self.assertEqual(len(credits["router_row_credits"]), 6)
         self.assertEqual(credits["router_row_credits"][0], credits["router_row_credits"][4])
+
+    def test_repeating_calls_does_not_increase_trajectory_weight(self):
+        for count in (1, 3, 8):
+            rows = [row("Router Agent", "T1", 1, selected="VERIFY") for _ in range(count)]
+            rows.append(row("Router Agent", "T2", 0, selected="FINISH"))
+            _, credits, normalized = statistics(rows, normalize=True)
+            key = ("Q1", 1, False, "INIT")
+            self.assertEqual(credits["router_group_baselines"][key], 0.5)
+            self.assertEqual(normalized["router_group_stds"][key], 0.5)
+            self.assertEqual(len(credits["router_row_credits"]), count + 1)
+            self.assertEqual(list(credits["router_row_credits"].values()), [0.5] * count + [-0.5])
+
+    def test_repeated_decisions_in_one_trajectory_still_trigger_singleton_fallback(self):
+        rows = [row("Router Agent", "T1", 1, prefix=("SEARCH",), step=2) for _ in range(3)]
+        rows.append(row("Router Agent", "T2", 0))
+        key = ("Q1", 2, False, "SEARCH")
+        for enabled in (False, True):
+            groups, credits, normalized = statistics(rows + [rows[0]], normalize=True, singleton_fallback=enabled)
+            self.assertEqual(len(groups["router_groups"][key]), 3)
+            expected = 0.5 if enabled else 0.0
+            self.assertEqual(key in credits["router_std_overrides"], enabled)
+            for index in (0, 1, 2, 4):
+                self.assertEqual(credits["router_row_credits"][index], expected)
+                self.assertAlmostEqual(normalized["router_row_advantages"][index], expected / (expected + 1e-6))
 
     def test_same_action_with_different_rewards_now_gets_credit(self):
         rows = [row("Router Agent", "T1", 1, selected="SOLVE"),
@@ -246,13 +315,13 @@ class RoleCreditTests(unittest.TestCase):
         np.testing.assert_allclose(list(normalized["router_row_advantages"].values()),
                                    np.array([0.5, -0.5]) / (0.5 + 1e-6))
 
-    def test_router_singleton_prefix_falls_back_to_question_baseline(self):
+    def test_router_singleton_macro_state_falls_back_to_question_baseline(self):
         rows = [
             row("Router Agent", "T1", 1, prefix=("SEARCH",), selected="ANSWER", step=2),
             row("Router Agent", "T2", 0, prefix=(), selected="ANSWER", step=1),
         ]
         groups, credits, normalized = statistics(rows, normalize=True, singleton_fallback=True)
-        key = ("Q1", ("SEARCH",))
+        key = ("Q1", 2, False, "SEARCH")
         self.assertEqual(len(groups["router_groups"][key]), 1)
         self.assertAlmostEqual(credits["router_group_baselines"][key], 0.5)
         self.assertAlmostEqual(credits["router_std_overrides"][key], 0.5)
@@ -297,7 +366,10 @@ class RoleCreditTests(unittest.TestCase):
                                       norm_adv_by_std_in_grpo=normalize)
                     credits = np.array([0.05, -0.05])
                     if normalize:
-                        credits /= 0.05 + 1e-6
+                        # Router scale is the std of trajectory means: this
+                        # batch has one trajectory, so only epsilon remains.
+                        std = 0.0 if role == "Router Agent" else 0.05
+                        credits /= std + 1e-6
                     expected = credits[:, None] * np.array([[1, 1], [1, 0]])
                     np.testing.assert_allclose(batch.batch["advantages"], expected, rtol=1e-6)
 
@@ -379,7 +451,8 @@ class RoleCreditTests(unittest.TestCase):
         # Rows 0 and 7 are the two rollouts' root Router decisions. Both chose
         # SOLVE, so action-level credit used to leave them at 0; response-level
         # credit compares their outcomes (1.0 vs 0.0) against the group mean.
-        expected = np.array([0.5, 1 / 3, 0.5, 0, 0, 1 / 3, 0, -0.5, -2 / 3, -0.5])
+        # The two SOLVE-ending paths in T1 share a macro group with T2.
+        expected = np.array([0.5, 1 / 3, 0.5, 0, 0, 1 / 3, 0.5, -0.5, -2 / 3, -0.5])
         np.testing.assert_allclose(padded.batch["advantages"][:, 0], expected[padded.non_tensor_batch["row_id"].astype(int)])
         np.testing.assert_array_equal(padded.batch["advantages"][:, 2], 0)
         updates = utils["split_batch_by_wg_ids"](padded, worker_groups)

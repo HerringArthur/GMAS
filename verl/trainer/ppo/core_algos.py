@@ -96,29 +96,13 @@ def _normalize_group_scalar(value: Any) -> Any:
     return to_hashable(value)
 
 
-def _normalize_prefix_key(value: Any, field_name: str) -> Tuple[Any, ...]:
-    """Normalize a serialized agent path into a hashable tuple.
-
-    Router metadata is carried through ``DataProto.non_tensor_batch`` and can be
-    represented as a tuple, list, or object-array element depending on where the
-    batch was collated.  Keeping the path as a tuple prevents list identity and
-    NumPy broadcasting from changing the grouping key.
-    """
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, np.ndarray):
-        value = value.tolist()
-    if not isinstance(value, (list, tuple)):
-        raise TypeError(f"{field_name} must contain a list or tuple path, got {type(value)!r}.")
-    return tuple(_normalize_group_scalar(item) for item in value)
-
-
 def build_router_subagent_group_index(
     *,
     agent_ids: Sequence[Any],
     uids: Sequence[Any],
     traj_uids: Sequence[Any],
-    parent_prefix_keys: Sequence[Any],
+    has_candidates: Sequence[Any],
+    last_role_ids: Sequence[Any],
     selected_roles: Sequence[Any],
     env_steps: Sequence[Any],
     is_action_valid: Sequence[Any],
@@ -137,7 +121,8 @@ def build_router_subagent_group_index(
     Only padding copies with the same ``(traj_uid, rollout_row_id)`` share a
     statistical unit and receive the same role credit.
 
-    Router rows are grouped by ``(uid, parent_prefix_key)`` and deduplicated by
+    Router rows are grouped by ``(uid, env_step, has_candidate, last_role_id)``
+    using state recorded before the Router call, and deduplicated by
     ``(traj_uid, env_step, rollout_row_id)`` within that group. The row ID is
     assigned before training padding, so real retries count separately even
     within one environment step, while padding copies count once. Invalid
@@ -148,12 +133,14 @@ def build_router_subagent_group_index(
         agent_ids: Agent name for each response row.
         uids: Task/group uid for each response row.
         traj_uids: Unique trajectory uid for each response row.
-        parent_prefix_keys: Role path immediately before the Router choice.
+        has_candidates: Whether a candidate answer exists before the Router call.
+        last_role_ids: Last Worker with valid output before the Router call,
+            or ``INIT`` if none has produced valid output.
             Values on role rows do not affect their credit grouping.
         selected_roles: Parsed Router choice, including ``FINISH``. Values on
             role rows are ignored.
-        env_steps: Existing environment-step metadata, used only to identify
-            Router decisions within a comparison group.
+        env_steps: Environment step used in the macro-state grouping key and
+            to identify Router decisions within a comparison group.
         is_action_valid: Validity flag for each response row. Invalid Router
             outputs use the internal ``__INVALID__`` action for statistics.
         rollout_row_ids: IDs assigned to actual responses before padding.
@@ -166,7 +153,8 @@ def build_router_subagent_group_index(
         ``subagent_groups``:
             ``{(uid, role): {(traj_uid, rollout_row_id): [row_indices]}}``.
         ``router_groups``:
-            ``{(uid, parent_prefix_key): {(traj_uid, env_step, rollout_row_id): {row_indices,
+            ``{(uid, env_step, has_candidate, last_role_id):
+            {(traj_uid, env_step, rollout_row_id): {row_indices,
             selected_action}}}``.
         ``row_to_subagent_unit`` and ``row_to_router_unit``:
             Reverse mappings used to broadcast a later credit to every original
@@ -178,7 +166,8 @@ def build_router_subagent_group_index(
         "agent_ids": agent_ids,
         "uids": uids,
         "traj_uids": traj_uids,
-        "parent_prefix_keys": parent_prefix_keys,
+        "has_candidates": has_candidates,
+        "last_role_ids": last_role_ids,
         "selected_roles": selected_roles,
         "env_steps": env_steps,
         "is_action_valid": is_action_valid,
@@ -189,17 +178,18 @@ def build_router_subagent_group_index(
         raise ValueError(f"Router/SubAgent metadata arrays must have equal lengths, got {lengths}.")
 
     subagent_groups: Dict[Tuple[Any, Any], Dict[Tuple[Any, Any], List[int]]] = {}
-    router_groups: Dict[Tuple[Any, Tuple[Any, ...]], Dict[Tuple[Any, ...], Dict[str, Any]]] = {}
+    router_groups: Dict[Tuple[Any, ...], Dict[Tuple[Any, ...], Dict[str, Any]]] = {}
     row_to_subagent_unit: Dict[int, Tuple[Tuple[Any, ...], Tuple[Any, Any]]] = {}
     row_to_router_unit: Dict[int, Tuple[Any, ...]] = {}
     invalid_router_rows: List[int] = []
 
-    for row_index, (agent_id, uid, traj_uid, parent_prefix_key, selected_role, env_step, valid, rollout_row_id) in enumerate(
+    for row_index, (agent_id, uid, traj_uid, has_candidate, last_role_id, selected_role, env_step, valid, rollout_row_id) in enumerate(
         zip(
             agent_ids,
             uids,
             traj_uids,
-            parent_prefix_keys,
+            has_candidates,
+            last_role_ids,
             selected_roles,
             env_steps,
             is_action_valid,
@@ -221,8 +211,12 @@ def build_router_subagent_group_index(
         if not bool(valid):
             invalid_router_rows.append(row_index)
 
-        normalized_parent_prefix = _normalize_prefix_key(parent_prefix_key, "parent_prefix_key")
-        router_group_key = (normalized_uid, normalized_parent_prefix)
+        router_group_key = (
+            normalized_uid,
+            _normalize_group_scalar(env_step),
+            bool(has_candidate),
+            _normalize_group_scalar(last_role_id),
+        )
         router_group = router_groups.setdefault(router_group_key, {})
         decision_key = (
             normalized_traj_uid, _normalize_group_scalar(env_step), normalized_row_id,
@@ -238,7 +232,7 @@ def build_router_subagent_group_index(
         elif unit["selected_action"] != normalized_action:
             raise ValueError(
                 "A Router deduplication unit contains conflicting selected actions: "
-                f"uid={normalized_uid!r}, parent_prefix_key={normalized_parent_prefix!r}, "
+                f"macro_state={router_group_key!r}, "
                 f"traj_uid={normalized_traj_uid!r}, env_step={env_step!r}."
             )
         unit["row_indices"].append(row_index)
@@ -296,7 +290,7 @@ def _question_reward_stats(
     """Per-question reward mean and population std over distinct trajectories.
 
     Works for both group tables: role groups are keyed by ``(uid, role)`` with
-    units ``(traj_uid, rollout_row_id)``, router groups by ``(uid, prefix)``
+    units ``(traj_uid, rollout_row_id)``, router groups by macro state
     with units ``(traj_uid, env_step, rollout_row_id)``. In both cases the unit
     key starts with ``traj_uid`` and every unit of one trajectory carries the
     same episode reward, so the first unit seen per ``(uid, traj_uid)`` is
@@ -371,16 +365,17 @@ def compute_router_credit(
 ) -> Dict[str, Any]:
     """Compute response-relative credit for deduplicated Router units.
 
-    Every distinct decision in a ``(uid, parent_prefix_key)`` group receives
-    its own trajectory reward minus the group mean. Grouping by prefix keeps
-    the comparison between trajectories that made the same routing choices so
-    far; unlike action-level credit, a group where every trajectory picked the
-    same action still yields credit whenever their outcomes differ.
+    Every distinct decision in a ``(uid, env_step, has_candidate, last_role_id)``
+    group receives its own adjusted reward minus the group mean. Macro state is
+    recorded before the decision; earlier role paths and the selected action
+    do not split groups. First average the adjusted rewards of real decisions
+    within each trajectory, then compute the baseline and population standard
+    deviation across those trajectory means with equal trajectory weight.
+    Padding copies count once. Each decision retains its own adjusted reward
+    for credit, so within-trajectory format penalties remain distinguishable.
 
-    With ``singleton_fallback``, a decision whose prefix occurs in only one
-    trajectory cannot be compared inside its own group (the mean is that
-    trajectory's own reward), so it falls back to the question-level mean and
-    std over distinct trajectories.
+    With ``singleton_fallback``, a group containing only one distinct trajectory
+    uses the question-level mean and std over distinct trajectories instead.
 
     ``router_action_statistics`` is retained for diagnostics and no longer
     enters the credit.
@@ -391,17 +386,23 @@ def compute_router_credit(
         if singleton_fallback else {}
     )
     unit_credits: Dict[Tuple[Any, ...], Any] = {}
-    group_baselines: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
+    group_baselines: Dict[Tuple[Any, ...], Any] = {}
+    group_stds: Dict[Tuple[Any, ...], float] = {}
     std_overrides: Dict[Tuple[Any, ...], float] = {}
-    action_statistics: Dict[Tuple[Any, Tuple[Any, ...]], Dict[Any, Dict[str, Any]]] = {}
+    action_statistics: Dict[Tuple[Any, ...], Dict[Any, Dict[str, Any]]] = {}
     row_credits: Dict[int, Any] = {}
 
     for group_key, decision_units in group_index["router_groups"].items():
-        rewards = [unit_rewards[(group_key, decision_key)] for decision_key in decision_units]
-        baseline = sum(rewards) / len(rewards)
-        if singleton_fallback and len(decision_units) == 1:
+        trajectory_rewards: Dict[Any, List[float]] = defaultdict(list)
+        for decision_key in decision_units:
+            trajectory_rewards[decision_key[0]].append(unit_rewards[(group_key, decision_key)])
+        trajectory_means = [sum(values) / len(values) for values in trajectory_rewards.values()]
+        baseline = sum(trajectory_means) / len(trajectory_means)
+        std = math.sqrt(sum((value - baseline) ** 2 for value in trajectory_means) / len(trajectory_means))
+        if singleton_fallback and len(trajectory_means) == 1:
             baseline, std = question_stats[group_key[0]]
             std_overrides[group_key] = std
+        group_stds[group_key] = std
 
         action_rewards: Dict[Any, List[Any]] = defaultdict(list)
         for decision_key, unit in decision_units.items():
@@ -409,7 +410,7 @@ def compute_router_credit(
         action_statistics[group_key] = {
             action: {
                 "count": len(action_values),
-                "probability": len(action_values) / len(rewards),
+                "probability": len(action_values) / len(decision_units),
                 "mean_reward": sum(action_values) / len(action_values),
             }
             for action, action_values in action_rewards.items()
@@ -426,6 +427,7 @@ def compute_router_credit(
     return {
         "router_unit_credits": unit_credits,
         "router_group_baselines": group_baselines,
+        "router_group_stds": group_stds,
         "router_std_overrides": std_overrides,
         "router_action_statistics": action_statistics,
         "router_row_credits": row_credits,
@@ -452,10 +454,11 @@ def normalize_router_subagent_credit(
     """Normalize SubAgent and Router credit within their own statistical groups.
 
     Role standard deviations use equally weighted real-call credits within each
-    ``(uid, role)`` group. Router standard deviations use the equally weighted
-    decision credits within each ``(uid, parent_prefix_key)`` group, matching
-    the response-level credit. No response row duplication is used when
-    calculating either scale.
+    ``(uid, role)`` group. Router standard deviations are calculated from the
+    equally weighted trajectory mean rewards, with the question-level override
+    for singleton-trajectory groups, in ``compute_router_credit``. Each Router
+    decision keeps its individual reward-minus-baseline numerator. No padding
+    duplication is used when calculating either scale.
     """
     subagent_unit_credits = credit_result["subagent_unit_credits"]
     router_unit_credits = credit_result["router_unit_credits"]
@@ -483,18 +486,12 @@ def normalize_router_subagent_credit(
                 subagent_row_advantages[row_index] = advantage
 
     router_unit_advantages: Dict[Tuple[Any, ...], Any] = {}
-    router_group_stds: Dict[Tuple[Any, Tuple[Any, ...]], Any] = {}
+    router_group_stds: Dict[Tuple[Any, ...], Any] = {}
     router_row_advantages: Dict[int, Any] = {}
-    # Singleton groups fall back to the question-level std, matching the
-    # question-level baseline used for their credit.
-    router_std_overrides = credit_result.get("router_std_overrides", {})
+    # Use the trajectory-mean scale computed together with the baseline;
+    # individual decision credits can still vary within a trajectory.
     for group_key, decision_units in group_index["router_groups"].items():
-        if group_key in router_std_overrides:
-            std = router_std_overrides[group_key]
-        else:
-            credits = [router_unit_credits[(group_key, decision_key)] for decision_key in decision_units]
-            variance = sum(credit * credit for credit in credits) / len(credits)
-            std = math.sqrt(variance)
+        std = credit_result["router_group_stds"][group_key]
         router_group_stds[group_key] = std
         scale = std + epsilon if norm_adv_by_std_in_grpo else 1.0
         for decision_key, unit in decision_units.items():
@@ -538,7 +535,8 @@ def build_router_subagent_group_index_from_batch(
         "agent_id",
         "uid",
         "traj_uid",
-        "parent_prefix_key",
+        "has_candidate",
+        "last_role_id",
         "selected_role",
         "env_step",
         "is_action_valid",
@@ -555,7 +553,8 @@ def build_router_subagent_group_index_from_batch(
         agent_ids=non_tensor_batch["agent_id"],
         uids=non_tensor_batch["uid"],
         traj_uids=non_tensor_batch["traj_uid"],
-        parent_prefix_keys=non_tensor_batch["parent_prefix_key"],
+        has_candidates=non_tensor_batch["has_candidate"],
+        last_role_ids=non_tensor_batch["last_role_id"],
         selected_roles=non_tensor_batch["selected_role"],
         env_steps=non_tensor_batch["env_step"],
         is_action_valid=non_tensor_batch["is_action_valid"],

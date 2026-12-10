@@ -365,10 +365,54 @@ class RoleRouterTests(unittest.TestCase):
         self.assertEqual(orchestra.role_paths, [("SOLVE",), ("VERIFY", "SOLVE", "SOLVE"), ()])
         self.assertEqual(len(orchestra.team_context[1]), 1)
         self.assertEqual(first[0]["batch"].non_tensor_batch["parent_prefix_key"].tolist(), [(), (), ()])
+        # Every row carries the pre-Router snapshot, including Worker rows
+        # generated later. Invalid Worker outputs, invalid Router attempts,
+        # FINISH and inactive samples do not advance the last valid role.
+        for buffer, candidates, last_roles in (
+            (first, [False, False, False], ["INIT", "INIT", "INIT"]),
+            (second, [True, False, False], ["SOLVE", "INIT", "INIT"]),
+            (third, [True, True, False], ["SOLVE", "SOLVE", "INIT"]),
+        ):
+            for entry in buffer:
+                metadata = entry["batch"].non_tensor_batch
+                self.assertEqual(metadata["has_candidate"].tolist(), candidates)
+                self.assertEqual(metadata["last_role_id"].tolist(), last_roles)
+                self.assertEqual(metadata["has_candidate"].shape, (3,))
+                self.assertEqual(metadata["last_role_id"].shape, (3,))
         orchestra.reset()
         self.assertIsNone(orchestra.role_paths)
+        self.assertIsNone(orchestra.last_role_ids)
         orchestra.initialize_context({"text": ["new rollout"] * 3})
         self.assertEqual(orchestra.role_paths, [(), (), ()])
+        self.route(["SOLVE"] * 3)
+        self.respond("SOLVE", ["new answer"] * 3)
+        _, fresh = self.run_round(active=(True, True, True))
+        self.assertEqual(fresh[0]["batch"].non_tensor_batch["has_candidate"].tolist(), [False] * 3)
+        self.assertEqual(fresh[0]["batch"].non_tensor_batch["last_role_id"].tolist(), ["INIT"] * 3)
+
+    def test_invalid_worker_and_router_outputs_preserve_previous_valid_role(self):
+        orchestra = self.make_orchestra(context_runs=1)
+        self.route(["SOLVE", "SOLVE"])
+        self.respond("SOLVE", ["answer A", "answer B"])
+        self.run_round(active=(True, True))
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["SOLVE", "SOLVE"])
+
+        self.route(["VERIFY", "VERIFY"])
+        self.respond("VERIFY", ["invalid review", "valid review"], valid=[False, True])
+        _, review = self.run_round(active=(True, True))
+        self.assertEqual(review[0]["batch"].non_tensor_batch["last_role_id"].tolist(), ["SOLVE", "SOLVE"])
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["SOLVE", "VERIFY"])
+
+        self.route(["UNKNOWN", "UNKNOWN"], valid=[False, False])
+        _, invalid = self.run_round(active=(True, True))
+        self.assertEqual(invalid[0]["batch"].non_tensor_batch["last_role_id"].tolist(), ["SOLVE", "VERIFY"])
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["SOLVE", "VERIFY"])
+
+        orchestra.initialize_context({"text": ["next step"] * 2})
+        self.route(["FINISH", "FINISH"])
+        _, finish = self.run_round(active=(True, True), step=2)
+        self.assertEqual(finish[0]["batch"].non_tensor_batch["last_role_id"].tolist(), ["SOLVE", "VERIFY"])
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["SOLVE", "VERIFY"])
 
     def test_latest_verification_survives_window_and_marks_candidate_changes(self):
         orchestra = self.make_orchestra(roles=("VERIFY", "ANSWER"), env_name="search", context_runs=1)
@@ -688,6 +732,12 @@ class RoleRouterTests(unittest.TestCase):
         self.assertEqual([row["parent_prefix_key"] for row in rows[0]],
                          [(), (), ("SEARCH",), ("SEARCH",), ("SEARCH",), ("SEARCH", "ANSWER")])
         self.assertEqual([row["parent_prefix_key"] for row in rows[1]], [(), (), ("ANSWER",)])
+        self.assertEqual([row["has_candidate"] for row in rows[0]],
+                         [False, False, False, False, False, True])
+        self.assertEqual([row["last_role_id"] for row in rows[0]],
+                         ["INIT", "INIT", "SEARCH", "SEARCH", "SEARCH", "ANSWER"])
+        self.assertEqual([row["has_candidate"] for row in rows[1]], [False, False, True])
+        self.assertEqual([row["last_role_id"] for row in rows[1]], ["INIT", "INIT", "ANSWER"])
 
     def test_search_pauses_executable_active_rows_even_when_format_is_invalid(self):
         orchestra = self.make_orchestra(roles=("SEARCH",), env_name="search")
@@ -704,6 +754,7 @@ class RoleRouterTests(unittest.TestCase):
         self.assertIn(query, "".join(orchestra.team_context[0]))
         self.assertNotIn("broken request", "".join(orchestra.team_context[1]))
         self.assertEqual(orchestra.candidate_answers, ["", "", ""])
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["INIT"] * 3)
         self.assertEqual(buffer[0]["batch"].non_tensor_batch["search_executable"].tolist(), [False] * 3)
 
         self.route(["SEARCH"] * 3)
@@ -712,6 +763,7 @@ class RoleRouterTests(unittest.TestCase):
         actions, _ = self.run_round(active=(True, True, False))
         self.assertEqual(actions, [query, second_query, ""])
         self.assertEqual(orchestra.return_reasons.tolist(), ["search", "search", ""])
+        self.assertEqual(orchestra.last_role_ids.tolist(), ["INIT", "SEARCH", "INIT"])
         for name in ("Router Agent", "SEARCH"):
             self.assertEqual(orchestra.agents[name].calls[-1]["agent_active_mask"].tolist(), [False, True, False])
         self.assertEqual(self.run_round(active=(True, True, False))[1], [])
@@ -919,6 +971,8 @@ class RoleRouterTests(unittest.TestCase):
         actions, buffer = self.run_round(active=(True, True))
         self.assertEqual(actions, ["valid answer", ""])
         self.assertEqual(buffer[0]["batch"].non_tensor_batch["is_action_valid"].tolist(), [True, True])
+        self.assertEqual(buffer[0]["batch"].non_tensor_batch["has_candidate"].tolist(), [True, False])
+        self.assertEqual(buffer[0]["batch"].non_tensor_batch["last_role_id"].tolist(), ["SOLVE", "INIT"])
         self.assertEqual(orchestra.return_reasons.tolist(), ["finish", "finish"])
 
     def test_reviews_and_other_roles_preserve_candidate_answers_and_training_rows(self):
