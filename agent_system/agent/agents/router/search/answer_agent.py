@@ -30,8 +30,7 @@ ANSWER_PROMPT = r"""
 {env_prompt}
 
 # Current Candidate Answer
-Treat this candidate as unverified.
-{candidate_answer}
+{candidate_answer_state}
 
 # Your Teammates' Outputs at Step {step}
 {team_context}
@@ -55,6 +54,8 @@ Output nothing else and end immediately after </answer>.
 @AgentRegistry.register("ANSWER")
 class AnswerAgent(BaseAgent):
     """Compose an answer from the task, evidence, and shared review feedback."""
+
+    candidate_warning = "Treat this candidate as unverified."
 
     def __init__(self, wg_id: str, tokenizer: PreTrainedTokenizer, processor, config: Any):
         super().__init__(

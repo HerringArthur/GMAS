@@ -38,7 +38,8 @@ Agent contract:
   preserve complete responses. Search VERIFY requires one terminal yes/no verdict
   and preserves the complete report.
   Role agents supply an empty ``selected_role`` field.
-  This module does not parse model-generated tags.
+  Display-only filtering removes routing and search echoes; agent metadata
+  remains the authority for execution and validity.
   Orchestra attaches ``parent_prefix_key`` to each batch for Router credit.
   Role credit uses the task and role identity, independently of this prefix.
   Valid role responses and executable SEARCH queries update team_context. Only
@@ -62,6 +63,7 @@ in the trainer from collected trajectory rewards and routing metadata.
 """
 
 import importlib
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -70,6 +72,39 @@ from transformers import PreTrainedTokenizer
 from verl import DataProto
 
 from agent_system.agent.orchestra.base import BaseOrchestra
+from agent_system.memory.router_state import verification_state
+
+
+def _router_context(response: str) -> str:
+    """Share an optional assignment, not the routing control block itself."""
+    match = re.fullmatch(
+        r"\s*(?:<think>(.*?)</think>\s*)?<route>[^<>]+</route>\s*",
+        response, flags=re.DOTALL,
+    )
+    return (match[1] or "").strip() if match else response
+
+
+def _history_queries(observation: str) -> set:
+    """Read executed actions from History, excluding quoted tool evidence."""
+    _, marker, history = observation.partition("History:")
+    if not marker:
+        return set()
+    history = re.sub(r"<information>.*?</information>", "", history, flags=re.DOTALL)
+    return {
+        " ".join(match[1].split())
+        for match in re.finditer(r"^Step \d+:\s*(<search>.*?</search>)", history, flags=re.MULTILINE | re.DOTALL)
+    }
+
+
+def _without_search_echoes(run: str, queries: set) -> str:
+    """Remove only SEARCH's own output; reviews and assignments stay intact."""
+    run = re.sub(
+        r'\nThe output of "SEARCH": (<search>.*?</search>)\n',
+        lambda match: "" if " ".join(match[1].split()) in queries else match[0],
+        run, flags=re.DOTALL,
+    )
+    # A run with no remaining collaboration content does not occupy the window.
+    return "" if re.fullmatch(r"\s*\[Environment step \d+\]\s*", run) else run
 
 
 def update_team_context(
@@ -79,12 +114,11 @@ def update_team_context(
     agent_active_mask: Optional[np.ndarray] = None,
     *,
     step: int,
-    max_context_runs: int,
 ) -> List[List[str]]:
-    """Keep the latest runs directly in each sample's team context.
+    """Assemble the current run without evicting preceding collaboration.
 
-    Router starts a run; its selected role appends to the same entry. Invalid
-    Router responses are passed as empty strings so attempts still count.
+    Router starts a provisional entry; its selected role appends to that entry.
+    Empty entries are discarded and the window is trimmed after role dispatch.
     """
     if agent_active_mask is None:
         agent_active_mask = np.ones(len(team_context), dtype=bool)
@@ -92,10 +126,11 @@ def update_team_context(
     for i in range(len(team_context)):
         if agent_active_mask[i]:
             if agent_id == "Router Agent":
-                team_context[i].append(f'\n[Environment step {step}]\n' if text_response[i] else "")
-            if text_response[i]:
+                team_context[i].append(f'\n[Environment step {step}]\n' if text_response[i].strip() else "")
+            if text_response[i].strip():
+                if not team_context[i][-1]:
+                    team_context[i][-1] = f'\n[Environment step {step}]\n'
                 team_context[i][-1] += f'\nThe output of "{agent_id}": {text_response[i]}\n'
-            team_context[i] = team_context[i][-max_context_runs:]
     return team_context
 
 
@@ -123,7 +158,8 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
 
     Each run() performs one Router call and at most one role call per sample.
     The rollout collector repeats run() and owns the round budget. Each sample
-    retains its latest max_context_runs completed runs across environment steps.
+    retains its latest max_context_runs nonempty completed runs across environment
+    steps. Empty attempts do not evict prior collaboration.
     During a run, the selected role also sees the current Router assignment.
     Candidate answers persist independently until reset() starts a new rollout.
     Role paths also persist for Router credit, independently of history eviction.
@@ -161,6 +197,7 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         self.candidate_answers = None
         self.return_reasons = None
         self.role_paths = None
+        self.latest_verification = None
 
     def reset(self):
         super().reset()
@@ -169,6 +206,7 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         self.candidate_answers = None
         self.return_reasons = None
         self.role_paths = None
+        self.latest_verification = None
 
     def save_to_buffer(self, name: str, batch: DataProto):
         # All role rows need the same metadata columns when the collector
@@ -188,6 +226,8 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             self.candidate_answers = [""] * len(text_actions)
         if self.role_paths is None:
             self.role_paths = [()] * len(text_actions)
+        if self.latest_verification is None:
+            self.latest_verification = [None] * len(text_actions)
         self.text_actions = text_actions
         self.return_reasons = np.full(len(self.text_actions), "", dtype=object)
         return self.text_actions, ["".join(runs) for runs in self.team_context], env_obs
@@ -208,12 +248,22 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         if not pending_mask.any():
             return self.text_actions.copy(), self.multiagent_batch_buffer
 
+        scene = self.config.env.env_name
+        history_queries = [set() for _ in self.team_context]
+        if scene == "search":
+            for i in np.flatnonzero(pending_mask):
+                history_queries[i] = _history_queries(env_obs["text"][i])
+                self.team_context[i] = [
+                    _without_search_echoes(run, history_queries[i]) for run in self.team_context[i]
+                ]
+                self.team_context[i] = [run for run in self.team_context[i] if run.strip()]
+
         # 1. Route each pending sample once, using work from preceding calls.
         prompt_context = ["".join(runs) for runs in self.team_context]
         actor_rollout_wg = actor_rollout_wgs[self.agents_to_wg_mapping[self.ROUTER_AGENT]]
         router_batch, router_responses = self.agents[self.ROUTER_AGENT].call(
             gen_batch=gen_batch,
-            env_obs=env_obs,
+            env_obs={**env_obs, "router_verify": self.latest_verification.copy()} if scene == "search" else env_obs,
             team_context=prompt_context,
             candidate_answers=self.candidate_answers,
             actor_rollout_wg=actor_rollout_wg,
@@ -224,19 +274,19 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
         selections = router_batch.non_tensor_batch["selected_role"]
         finish_mask = selections == self.FINISH
         route_mask = pending_mask & router_batch.non_tensor_batch["is_action_valid"]
-        scene = self.config.env.env_name
         if scene == "search" and step == self.config.env.max_steps:
             route_mask &= selections != "SEARCH"
         router_batch.non_tensor_batch["is_action_valid"] = route_mask
         parent_prefix_keys = np.fromiter(self.role_paths, dtype=object, count=len(self.role_paths))
         router_batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys
+        router_context = [_router_context(text) for text in router_responses] if scene == "search" else router_responses
         self.team_context = update_team_context(
             self.ROUTER_AGENT, self.team_context,
-            np.where(route_mask, router_responses, "").tolist(),
-            agent_active_mask=pending_mask, step=step, max_context_runs=self.max_context_runs,
+            np.where(route_mask, router_context, "").tolist(),
+            agent_active_mask=pending_mask, step=step,
         )
-        # The role sees the same prior runs as the Router plus its new assignment,
-        # even though stored context has already evicted the oldest run.
+        # The role sees all preceding runs plus the current Router assignment.
+        # Do not evict anything until the complete run's content is known.
         prompt_context = [
             context + self.team_context[i][-1] if pending_mask[i] else context
             for i, context in enumerate(prompt_context)
@@ -268,13 +318,29 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
                 self.role_paths[i] += (role,)
             batch.non_tensor_batch["parent_prefix_key"] = parent_prefix_keys.copy()
             valid_mask = role_mask & batch.non_tensor_batch["is_action_valid"]
+            if scene == "search" and role == "VERIFY":
+                for i in np.flatnonzero(valid_mask):
+                    review = verification_state(responses[i], self.candidate_answers[i], step)
+                    if review is not None:
+                        self.latest_verification[i] = review
             is_search = scene == "search" and role == "SEARCH"
             usable_mask = valid_mask
             if is_search:
                 usable_mask = role_mask & batch.non_tensor_batch["search_executable"]
+            context_responses = responses.copy()
+            if is_search:
+                context_responses = [
+                    "" if " ".join(response.split()) in history_queries[i] else response
+                    for i, response in enumerate(responses)
+                ]
+            elif scene == "search" and role == "ANSWER":
+                context_responses = [
+                    "" if response.strip() == self.candidate_answers[i].strip() else response
+                    for i, response in enumerate(responses)
+                ]
             self.team_context = update_team_context(
-                role, self.team_context, responses, usable_mask,
-                step=step, max_context_runs=self.max_context_runs,
+                role, self.team_context, context_responses, usable_mask,
+                step=step,
             )
             update_answer = (
                 scene == "math" and role in ("SOLVE", "REVISE")
@@ -288,5 +354,9 @@ class RouterMultiAgentOrchestra(BaseOrchestra):
             if is_search:
                 self.return_reasons[usable_mask] = "search"
             self.save_to_buffer(role, batch)
+
+        for i in np.flatnonzero(pending_mask):
+            runs = [run for run in self.team_context[i] if run.strip()]
+            self.team_context[i] = runs[-self.max_context_runs:] if self.max_context_runs > 0 else []
 
         return self.text_actions.copy(), self.multiagent_batch_buffer

@@ -30,9 +30,7 @@ REVISER_PROMPT = r"""
 {env_prompt}
 
 # Current Candidate Answer
-The latest saved candidate is provided below for evaluation and improvement.
-Being saved does not imply that it is correct or has been verified.
-{candidate_answer}
+{candidate_answer_state}
 
 # Your Teammates' Outputs at Step {step}
 {team_context}

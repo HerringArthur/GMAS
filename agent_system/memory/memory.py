@@ -15,6 +15,7 @@
 
 from typing import List, Dict, Any, Tuple
 from .base import BaseMemory
+from .search_results import SearchResultRenderer
 
 class SimpleMemory(BaseMemory):
     """
@@ -102,7 +103,7 @@ class SimpleMemory(BaseMemory):
 
 class SearchMemory(BaseMemory):
     """
-    Memory manager: responsible for storing & fetching per‑environment history records.
+    Store raw search history; decode and deduplicate evidence when fetching it.
     """
     def __init__(self):
         self._data = None
@@ -165,15 +166,16 @@ class SearchMemory(BaseMemory):
         memory_contexts, valid_lengths = [], []
 
         for env_idx in range(self.batch_size):
-            recent = self._data[env_idx][-history_length:]
+            recent = self._data[env_idx][-history_length:] if history_length > 0 else []
             valid_len = len(recent)
             start_idx = len(self._data[env_idx]) - valid_len
 
+            renderer = SearchResultRenderer()
             lines = []
             for j, rec in enumerate(recent):
                 step_num = start_idx + j + 1
                 act = rec[action_key]
-                obs = rec[obs_key]
+                obs = renderer.render(rec[obs_key])
                 lines.append(
                     f"Step {step_num}:{act} {obs}\n"
                     # f"{act}\n{obs}\n"

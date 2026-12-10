@@ -23,6 +23,7 @@ from verl import DataProto
 from agent_system.agent.agents.base import BaseAgent
 from agent_system.agent.registry import AgentRegistry
 from agent_system.multi_turn_rollout.utils import available_roles_for, preprocess_batch
+from agent_system.memory.router_state import render_search_state, render_verification, state_from_observation
 
 
 ROLE_DESCRIPTIONS = {
@@ -44,8 +45,7 @@ ROUTER_PROMPT = """
 {env_prompt}
 
 # Current Candidate Answer
-Being saved does not imply that it is correct or has been verified.
-{candidate_answer}
+{candidate_answer_state}
 
 # Your Teammates' Outputs
 {team_context}
@@ -59,16 +59,47 @@ choose a role to prepare or correct it.
 """
 
 
+SEARCH_ROUTER_PROMPT = """
+{env_prompt}
+
+# Current Candidate Answer
+{candidate_answer_state}
+
+# Latest VERIFY Conclusion
+{team_context}
+
+# Your Role
+You are the Router Agent. Choose the next role from the search state and latest
+VERIFY conclusion. New Doc counts measure novelty, not factual support.
+An earlier review may no longer apply after the candidate or environment changes.
+VERIFY reviews the retrieved evidence and advises ANSWER or SEARCH.
+Use FINISH when a candidate exists and is ready to submit; otherwise select a role.
+"""
+
+
 @AgentRegistry.register("Router Agent")
 class RouterAgent(BaseAgent):
     """Select the next role or FINISH for each active sample."""
 
     def __init__(self, wg_id: str, tokenizer: PreTrainedTokenizer, processor, config: Any):
-        super().__init__("Router Agent", ROUTER_PROMPT, wg_id, tokenizer, processor, config)
+        prompt = SEARCH_ROUTER_PROMPT if config.env.env_name == "search" else ROUTER_PROMPT
+        super().__init__("Router Agent", prompt, wg_id, tokenizer, processor, config)
         self.role_ids = config.agent.role_ids
         self.max_steps = int(getattr(config.env, "max_steps", 1) or 1)
         router_cfg = getattr(getattr(config.agent, "orchestra", None), "router", None)
         self.max_rounds = int(getattr(router_cfg, "max_loop_num", 1) or 1)
+
+    def build_prompt(self, env_obs, team_context, step, candidate_answers=None):
+        if self.config.env.env_name != "search":
+            return super().build_prompt(env_obs, team_context, step, candidate_answers=candidate_answers)
+        states = env_obs.get("router_state")
+        if states is None:
+            states = [state_from_observation(text) for text in env_obs["text"]]
+        reviews = env_obs.get("router_verify", [None] * len(states))
+        candidates = candidate_answers if candidate_answers is not None else [""] * len(states)
+        compact_obs = {**env_obs, "text": [render_search_state(state) for state in states]}
+        summaries = [render_verification(review, candidates[i], step) for i, review in enumerate(reviews)]
+        return super().build_prompt(compact_obs, summaries, step, candidate_answers=candidates)
 
     def call(
         self,
@@ -88,22 +119,34 @@ class RouterAgent(BaseAgent):
             f"\n# Budget\n"
             f"Environment step {step} of {self.max_steps}; "
             f"collaboration round {round_index} of {self.max_rounds}.\n"
+            f"Environment steps remaining including current: {max(0, self.max_steps - step + 1)}; "
+            f"collaboration rounds remaining including current: {max(0, self.max_rounds - round_index + 1)}.\n"
         )
-        role_prompt = budget_line + "\n# Available Roles\n" + "\n".join(
+        if self.config.env.env_name == "search":
+            budget_line += f"Search opportunities remaining: {max(0, self.max_steps - step)}.\n"
+        role_options = budget_line + "\n# Available Roles\n" + "\n".join(
             f"<route>{role}</route>: {role_descriptions[role]}" for role in available_roles
-        ) + "\n<route>FINISH</route>: Submit the saved candidate answer.\n"
-        if last_search_step:
-            role_prompt += (
-                "\nThis is the final environment step. SEARCH is unavailable. "
-                "Prepare or check an answer, then submit it with FINISH.\n"
-            )
-        role_prompt += (
+        ) + "\n"
+        output_format = (
             "\n# Output Format\n"
             "Return exactly one of the route blocks listed above, including its tags.\n"
             "Output nothing else and end immediately after </route>.\n"
         )
         obs = self.build_prompt(env_obs, team_context, step, candidate_answers=candidate_answers)
-        obs["text"] = [prompt + role_prompt for prompt in obs["text"]]
+        for i, candidate in enumerate(candidate_answers):
+            has_candidate = bool(candidate and candidate.strip())
+            role_prompt = role_options
+            if has_candidate:
+                role_prompt += "<route>FINISH</route>: Submit the saved candidate answer.\n"
+            else:
+                role_prompt += "\nFINISH is unavailable until a candidate answer exists.\n"
+            if last_search_step:
+                role_prompt += "\nThis is the final environment step. SEARCH is unavailable. "
+                role_prompt += (
+                    "Prepare or check an answer, then submit it with FINISH.\n"
+                    if has_candidate else "Prepare a candidate answer before submitting.\n"
+                )
+            obs["text"][i] += role_prompt + output_format
         batch = preprocess_batch(
             gen_batch=gen_batch,
             obs=obs,

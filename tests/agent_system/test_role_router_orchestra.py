@@ -10,6 +10,7 @@ import sys
 import unittest
 import uuid
 from collections import deque
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -188,6 +189,154 @@ class RoleRouterTests(unittest.TestCase):
         )
         return actions, list(buffer)
 
+    def test_search_history_removes_query_echo_before_router_and_role_prompts(self):
+        from agent_system.memory import SearchMemory
+
+        orchestra = self.make_orchestra(roles=("SEARCH", "VERIFY"), env_name="search", context_runs=4)
+        query = "<search>founding date</search>"
+        route = "<route>SEARCH</route>"
+        orchestra.agents["Router Agent"].enqueue([route], ["SEARCH"])
+        self.respond("SEARCH", [query])
+        actions, search_buffer = self.run_round()
+        self.assertEqual(actions, [query])
+        self.assertIn(query, "".join(orchestra.team_context[0]))
+        self.assertNotIn("<route>", "".join(orchestra.team_context[0]))
+
+        memory = SearchMemory()
+        memory.reset(1)
+        memory.store({"search": actions, "information": ["<information>Founded in 1991.</information>"]})
+        history = memory.fetch(2, "information", "search")[0][0]
+        obs = ["Question: When was it founded?\nHistory:\n" + history]
+        orchestra.initialize_context({"text": obs})
+        orchestra.agents["Router Agent"].enqueue(["<route>VERIFY</route>"], ["VERIFY"])
+        review = "The passage supports 1991. Check the entity before answering. <verify>yes</verify>"
+        self.respond("VERIFY", [review])
+        self.run_round(step=2, observation=obs)
+        for role in ("Router Agent", "VERIFY"):
+            call = orchestra.agents[role].calls[-1]
+            self.assertNotIn(query, call["team_context"][0])
+            self.assertEqual((call["env_obs"]["text"][0] + call["team_context"][0]).count(query), 1)
+        self.assertEqual(len(orchestra.team_context[0]), 1)
+        self.assertIn("[Environment step 2]", orchestra.team_context[0][0])
+        self.assertIn(review, orchestra.team_context[0][0])
+        self.assertEqual(search_buffer[0]["batch"].batch["responses"], (route,))
+        self.assertEqual(search_buffer[1]["batch"].batch["responses"], (query,))
+        self.assertEqual(orchestra.role_paths, [("SEARCH", "VERIFY")])
+
+    def test_search_router_keeps_assignments_and_verify_query_suggestions(self):
+        orchestra = self.make_orchestra(roles=("VERIFY", "SEARCH"), env_name="search", context_runs=4)
+        instruction = "Check whether the date refers to incorporation or opening."
+        raw = f"<think>{instruction}</think><route>VERIFY</route>"
+        orchestra.agents["Router Agent"].enqueue([raw], ["VERIFY"])
+        review = "Missing opening date; ask SEARCH for opening date. <verify>no</verify>"
+        self.respond("VERIFY", [review])
+        self.run_round()
+        self.assertIn(instruction, orchestra.agents["VERIFY"].calls[-1]["team_context"][0])
+        self.assertNotIn("<route>", "".join(orchestra.team_context[0]))
+
+        query = "<search>opening date</search>"
+        obs = [f"History:\nStep 1:{query} <information>No date.</information>"]
+        orchestra.agents["Router Agent"].enqueue(["<route>SEARCH</route>"], ["SEARCH"])
+        self.respond("SEARCH", [query])
+        actions, buffer = self.run_round(observation=obs)
+        self.assertEqual(actions, [query])
+        self.assertEqual(orchestra.return_reasons.tolist(), ["search"])
+        self.assertNotIn(query, "".join(orchestra.team_context[0]))
+        self.assertIn(instruction, "".join(orchestra.team_context[0]))
+        self.assertIn(review, "".join(orchestra.team_context[0]))
+        self.assertEqual(buffer[-1]["batch"].batch["responses"], (query,))
+
+    def test_empty_search_runs_preserve_verify_for_workers_in_small_windows(self):
+        for window in (1, 2):
+            with self.subTest(window=window):
+                orchestra = self.make_orchestra(
+                    roles=("VERIFY", "SEARCH", "ANSWER"), env_name="search", context_runs=window,
+                )
+                query = "<search>opening date</search>"
+                obs = [f"History:\nStep 1:{query} <information>No date.</information>"]
+                orchestra.initialize_context({"text": obs})
+                orchestra.candidate_answers = ["<answer>1990</answer>"]
+                review = "Check opening versus incorporation before answering. <verify>no</verify>"
+                orchestra.agents["Router Agent"].enqueue(["<route>VERIFY</route>"], ["VERIFY"])
+                self.respond("VERIFY", [review])
+                self.run_round(observation=obs)
+                saved_context = deepcopy(orchestra.team_context)
+
+                for role, output, valid in (
+                    ("UNKNOWN", "", False),
+                    ("VERIFY", "invalid report", False),
+                    ("VERIFY", " \n ", True),
+                    ("ANSWER", "<answer>1990</answer>", True),
+                    ("SEARCH", query, True),
+                    ("SEARCH", query, True),
+                    ("SEARCH", query, True),
+                ):
+                    orchestra.initialize_context({"text": obs})
+                    orchestra.agents["Router Agent"].enqueue(
+                        [f"<route>{role}</route>"], [role], valid=[role != "UNKNOWN"],
+                    )
+                    if role != "UNKNOWN":
+                        self.respond(role, [output], valid=[valid])
+                    actions, buffer = self.run_round(observation=obs)
+                    self.assertEqual(orchestra.team_context, saved_context)
+                    if role != "UNKNOWN":
+                        context = orchestra.agents[role].calls[-1]["team_context"][0]
+                        self.assertEqual(context.count(review), 1)
+                        self.assertEqual(buffer[-1]["batch"].batch["responses"], (output,))
+                    if role == "SEARCH":
+                        self.assertEqual(actions, [query])
+                        self.assertEqual(orchestra.return_reasons.tolist(), ["search"])
+
+                orchestra.initialize_context({"text": obs})
+                orchestra.agents["Router Agent"].enqueue(["<route>ANSWER</route>"], ["ANSWER"])
+                self.respond("ANSWER", ["<answer>1991</answer>"])
+                self.run_round(observation=obs)
+                self.assertIn(review, orchestra.agents["ANSWER"].calls[-1]["team_context"][0])
+                self.assertEqual(len(orchestra.team_context[0]), window)
+                self.assertEqual(review in "".join(orchestra.team_context[0]), window == 2)
+
+    def test_search_echo_matching_is_per_sample_and_does_not_read_evidence_as_actions(self):
+        query = "<search>same query</search>"
+        for observation, omitted in (
+            (f"History:\nStep 1:{query} <information>Result.</information>", True),
+            (f"History:\nStep 1:<search>other query</search> <information>{query}</information>", False),
+            (f"History:\nStep 1:<search>other query</search> <information>Quote:\nStep 2:{query}</information>", False),
+            (f"The question mentions {query}, but no history is supplied.", False),
+        ):
+            with self.subTest(observation=observation):
+                orchestra = self.make_orchestra(roles=("SEARCH", "VERIFY"), env_name="search", context_runs=4)
+                orchestra.agents["Router Agent"].enqueue(["<route>SEARCH</route>"] * 2, ["SEARCH"] * 2)
+                self.respond("SEARCH", [query, query])
+                self.run_round(active=(True, True))
+                obs = [observation, "No history for this sample."]
+                orchestra.initialize_context({"text": obs})
+                orchestra.agents["Router Agent"].enqueue(["<route>VERIFY</route>"] * 2, ["VERIFY"] * 2)
+                self.respond("VERIFY", ["Review A.", "Review B."])
+                self.run_round(active=(True, True), step=2, observation=obs)
+                contexts = orchestra.agents["Router Agent"].calls[-1]["team_context"]
+                self.assertEqual(query not in contexts[0], omitted)
+                self.assertIn(query, contexts[1])
+                self.assertNotIn("Review B.", "".join(orchestra.team_context[0]))
+
+    def test_search_answer_context_records_changes_but_submission_keeps_latest_candidate(self):
+        orchestra = self.make_orchestra(roles=("ANSWER",), env_name="search", context_runs=6)
+        first, revised = "<answer>1990</answer>", "<answer>1991</answer>"
+        for answer in (first, first, revised, revised):
+            orchestra.agents["Router Agent"].enqueue(["<route>ANSWER</route>"], ["ANSWER"])
+            self.respond("ANSWER", [answer])
+            actions, buffer = self.run_round()
+            self.assertEqual(actions, [answer])
+            self.assertEqual(buffer[-1]["batch"].batch["responses"], (answer,))
+        context = "".join(orchestra.team_context[0])
+        self.assertEqual(context.count(first), 1)
+        self.assertEqual(context.count(revised), 1)
+        self.assertNotIn("<route>", context)
+        self.assertEqual(len(orchestra.team_context[0]), 2)
+        orchestra.agents["Router Agent"].enqueue(["<route>FINISH</route>"], ["FINISH"])
+        self.assertEqual(self.run_round()[0], [revised])
+        self.assertEqual(orchestra.candidate_answers, [revised])
+        self.assertEqual(orchestra.return_reasons.tolist(), ["finish"])
+
     def test_credit_paths_track_actual_calls_and_survive_history_eviction(self):
         orchestra = self.make_orchestra(context_runs=1)
         self.route(["SOLVE", "VERIFY", "SOLVE"])
@@ -220,6 +369,28 @@ class RoleRouterTests(unittest.TestCase):
         self.assertIsNone(orchestra.role_paths)
         orchestra.initialize_context({"text": ["new rollout"] * 3})
         self.assertEqual(orchestra.role_paths, [(), (), ()])
+
+    def test_latest_verification_survives_window_and_marks_candidate_changes(self):
+        orchestra = self.make_orchestra(roles=("VERIFY", "ANSWER"), env_name="search", context_runs=1)
+        self.route(["VERIFY", "VERIFY"])
+        self.respond("VERIFY", ["Evidence supports A. <verify>yes</verify>", "B needs evidence. <verify>no</verify>"])
+        self.run_round(active=(True, True))
+        reviews = deepcopy(orchestra.latest_verification)
+        self.route(["ANSWER", "ANSWER"])
+        self.respond("ANSWER", ["<answer>A</answer>", "<answer>B</answer>"])
+        self.run_round(active=(True, True))
+        self.route(["VERIFY", "VERIFY"])
+        self.respond("VERIFY", ["invalid report", "inactive"], valid=[False, True])
+        self.run_round(active=(True, False))
+        self.assertEqual(orchestra.latest_verification, reviews)
+        self.assertNotIn("Evidence supports A.", "".join(orchestra.team_context[0]))
+        self.assertEqual(orchestra.agents["Router Agent"].calls[-1]["env_obs"]["router_verify"], reviews)
+        orchestra.initialize_context({"text": ["new evidence A", "new evidence B"]})
+        self.assertEqual(orchestra.latest_verification, reviews)
+        orchestra.reset()
+        self.assertIsNone(orchestra.latest_verification)
+        orchestra.initialize_context({"text": ["new question"]})
+        self.assertEqual(orchestra.latest_verification, [None])
 
     def collect(self, environment):
         collector = SimpleNamespace(config=self.config, multiagent_orchestra=self.orchestra)
@@ -356,21 +527,22 @@ class RoleRouterTests(unittest.TestCase):
         self.assertIn("[Environment step 1]", orchestra.team_context[0][0])
         self.assertIn("[Environment step 2]", orchestra.team_context[0][1])
 
-    def test_invalid_runs_count_toward_window_without_recording_invalid_text(self):
+    def test_invalid_runs_do_not_evict_context_or_record_invalid_text(self):
         orchestra = self.make_orchestra()
         self.route(["SOLVE"])
         self.respond("SOLVE", ["Saved candidate"])
         self.run_round()
+        saved_context = deepcopy(orchestra.team_context)
         for _ in range(2):
             invalid_batch = self.route(["UNKNOWN"], valid=[False])
             self.run_round()
             self.assertFalse(invalid_batch.non_tensor_batch["is_action_valid"][0])
-        self.assertEqual(orchestra.team_context, [["", ""]])
+        self.assertEqual(orchestra.team_context, saved_context)
         self.assertEqual(orchestra.candidate_answers, ["Saved candidate"])
         self.route(["FINISH"])
         self.assertEqual(self.run_round()[0], ["Saved candidate"])
         router_call = orchestra.agents["Router Agent"].calls[-1]
-        self.assertEqual(router_call["team_context"], [""])
+        self.assertEqual(router_call["team_context"], ["".join(saved_context[0])])
         self.assertEqual(router_call["candidate_answers"], ["Saved candidate"])
 
     def test_invalid_outputs_wait_for_next_router_call_and_preserve_answer(self):
@@ -452,7 +624,7 @@ class RoleRouterTests(unittest.TestCase):
         self.assertEqual(router_call["team_context"], previous_context)
         self.assertEqual(router_call["candidate_answers"], ["Candidate answer"])
         self.assertEqual(orchestra.agents["VERIFY"].calls[-1]["candidate_answers"], ["Candidate answer"])
-        self.assertEqual(router_call["env_obs"], next_obs)
+        self.assertEqual(router_call["env_obs"], {**next_obs, "router_verify": [None]})
         self.assertNotIn("The candidate needs supporting evidence", "".join(orchestra.team_context[0]))
         self.assertIn("<search>supporting evidence</search>", "".join(orchestra.team_context[0]))
         self.assertIn("[Environment step 1]", "".join(orchestra.team_context[0]))
@@ -574,7 +746,7 @@ class RoleRouterTests(unittest.TestCase):
         self.assertEqual(router_batch.batch["responses"][0], "Assignment: SEARCH")
         self.assertFalse(orchestra.agents["SEARCH"].calls)
         self.assertEqual(orchestra.role_paths, [(), ("VERIFY",), ("ANSWER",), (), ()])
-        self.assertEqual(orchestra.team_context[0], [""])
+        self.assertEqual(orchestra.team_context[0], [])
         self.assertEqual(orchestra.return_reasons.tolist(), ["", "", "", "finish", ""])
         self.assertEqual([entry["agent_id"] for entry in buffer], ["Router Agent", "VERIFY", "ANSWER"])
 

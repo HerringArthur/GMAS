@@ -7,6 +7,7 @@ import os
 from agent_system.environments.prompts import *
 from agent_system.environments.base import EnvironmentManagerBase, to_numpy
 from agent_system.memory import SimpleMemory, SearchMemory
+from agent_system.memory.router_state import search_history_state
 
 import time
 
@@ -26,6 +27,7 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
 
         observations = {
             "text": self.build_text_obs(obs, init=True),
+            "router_state": self.build_router_state(),
             "image": None,
             "anchor": obs.copy()
         }
@@ -50,6 +52,7 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
 
         next_observations = {
             "text": self.build_text_obs(next_obs),
+            "router_state": self.build_router_state(),
             "image": None,
             "anchor": next_obs.copy()
         }
@@ -62,6 +65,12 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
         dones = to_numpy(dones)
 
         return next_observations, rewards, dones, infos
+
+    def build_router_state(self):
+        return [
+            {"question": task, "searches": search_history_state(self.memory[i]), "count_scope": "entire episode"}
+            for i, task in enumerate(self.tasks)
+        ]
 
     def build_text_obs(
         self,

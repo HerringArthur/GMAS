@@ -28,6 +28,8 @@ import numpy as np
 class BaseAgent:
     """Abstract agent.  All subclasses *must* implement :py:meth:`act`."""
 
+    candidate_warning = "Being saved does not imply that it is correct or has been verified."
+
     def __init__(self, name: str, prompt: str, wg_id: str, tokenizer: PreTrainedTokenizer, processor, config: Any):
         self.name = name
         self.prompt = prompt
@@ -60,11 +62,16 @@ class BaseAgent:
         bs = len(obs['text'])
         for i in range(bs):
             candidate_answer = candidate_answers[i] if candidate_answers is not None else ""
-            candidate_answer = candidate_answer or "No candidate answer has been generated yet."
+            candidate_answer_state = (
+                f"{self.candidate_warning}\n{candidate_answer}"
+                if candidate_answer and candidate_answer.strip()
+                else "Candidate Answer: None"
+            )
             if self.start_tag is not None and self.end_tag is not None:
                 obs['text'][i] = self.prompt.format(env_prompt=obs['text'][i],
                                                     team_context=team_context[i],
                                                     candidate_answer=candidate_answer,
+                                                    candidate_answer_state=candidate_answer_state,
                                                     step=step,
                                                     start_tag=self.start_tag,
                                                     end_tag=self.end_tag)
@@ -72,6 +79,7 @@ class BaseAgent:
                 obs['text'][i] = self.prompt.format(env_prompt=obs['text'][i],
                                                     team_context=team_context[i],
                                                     candidate_answer=candidate_answer,
+                                                    candidate_answer_state=candidate_answer_state,
                                                     step=step)
         return obs
 

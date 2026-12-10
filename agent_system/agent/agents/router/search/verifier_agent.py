@@ -29,8 +29,7 @@ VERIFIER_PROMPT = r"""
 {env_prompt}
 
 # Current Candidate Answer
-Treat this candidate as unverified.
-{candidate_answer}
+{candidate_answer_state}
 
 # Your Teammates' Outputs at Step {step}
 {team_context}
@@ -83,6 +82,8 @@ def parse_report(response: Optional[str]) -> Optional[VerificationReport]:
 
 class VerifierAgent(BaseAgent):
     """Review the evidence supporting the current candidate answer."""
+
+    candidate_warning = "Treat this candidate as unverified."
 
     def __init__(self, wg_id: str, tokenizer: PreTrainedTokenizer, processor, config: Any):
         super().__init__(
